@@ -1,11 +1,5 @@
 {
   "version": 2,
-  "rewrites": [
-    {
-      "source": "/(.*)",
-      "destination": "/server?__v_path=/$1"
-    }
-  ],
   "functions": {
     "server.py": {
       "excludeFiles": "{tests/**,test_*.py,*.db,*.db-*,ADMIN_CREDENTIALS.txt,.env,.env.*}"

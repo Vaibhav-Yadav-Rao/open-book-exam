@@ -211,7 +211,7 @@ def _extract_token(handler: BaseHTTPRequestHandler) -> str | None:
     return None
 
 
-class ExamRequestHandler(BaseHTTPRequestHandler):
+class handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args) -> None:
@@ -1814,13 +1814,13 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
-# Vercel Python serverless runtime entrypoint (`server.py` exports `handler`)
-handler = ExamRequestHandler
+# Preserve ExamRequestHandler alias for local server and test suite
+ExamRequestHandler = handler
 
 
 def run_server(host: str = "127.0.0.1", port: int = 8080) -> None:
     _ensure_db_ready()
-    server = ReusableThreadingHTTPServer((host, port), ExamRequestHandler)
+    server = ReusableThreadingHTTPServer((host, port), handler)
     print(f"Open Book Exam server running at http://{host}:{port}")
     try:
         server.serve_forever()

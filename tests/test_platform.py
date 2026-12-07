@@ -860,9 +860,11 @@ ANSWER: A
             self.assertTrue(has_bi_q, f"{fname} should contain bilingual sample questions")
 
     def test_11_vercel_entrypoint_and_rewrite_routing(self):
-        # 1. Top-level Vercel handler export
+        # 1. Top-level Vercel class `handler(BaseHTTPRequestHandler)` export (not alias)
         self.assertTrue(hasattr(server, "handler"))
+        self.assertEqual(server.handler.__name__, "handler")
         self.assertTrue(issubclass(server.handler, server.BaseHTTPRequestHandler))
+        self.assertIs(server.ExamRequestHandler, server.handler)
 
         # 2. VERCEL=1 resolves default DB path to /tmp/exam_platform.db when EXAM_DB_PATH is unset
         prev_exam_db = os.environ.pop("EXAM_DB_PATH", None)
