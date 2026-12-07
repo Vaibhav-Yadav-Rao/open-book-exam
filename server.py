@@ -29,7 +29,7 @@ from auth import (
     verify_google_id_token,
     verify_password,
 )
-from database import get_connection, init_db
+from database import get_connection, get_db_path, init_db
 from exam_engine import (
     admin_finish_attempt,
     admin_resume_attempt,
@@ -106,6 +106,25 @@ class _AuthRateLimiter:
 
 
 _AUTH_LIMITER = _AuthRateLimiter(max_failures=15, window_seconds=60)
+_DB_INIT_LOCK = threading.Lock()
+_INITIALIZED_DB_PATHS: set[str] = set()
+
+
+def _ensure_db_ready() -> None:
+    """Lazily initialize and normalize the configured SQLite database once per path."""
+    db_path = os.path.abspath(get_db_path())
+    if db_path in _INITIALIZED_DB_PATHS:
+        return
+    with _DB_INIT_LOCK:
+        if db_path in _INITIALIZED_DB_PATHS:
+            return
+        init_db(db_path)
+        conn = get_connection(db_path)
+        try:
+            recalculate_all_submitted_attempts(conn)
+        finally:
+            conn.close()
+        _INITIALIZED_DB_PATHS.add(db_path)
 
 
 def _is_safe_subpath(base_dir: str, candidate_path: str) -> bool:
@@ -211,10 +230,23 @@ class ExamRequestHandler(BaseHTTPRequestHandler):
         _apply_security_headers(self)
         self.end_headers()
 
-    def do_GET(self) -> None:
+    def _parse_request_target(self) -> tuple[str, dict]:
+        """Resolve path and query parameters, restoring paths forwarded via Vercel rewrites."""
         parsed = urlparse(self.path)
-        path = parsed.path
+        path = parsed.path or "/"
         query = parse_qs(parsed.query)
+        if "__v_path" in query:
+            v_raw = query.pop("__v_path", ["/"])[0] or "/"
+            v_raw = "/" + v_raw.lstrip("/")
+            v_parsed = urlparse(v_raw)
+            path = v_parsed.path or "/"
+            if v_parsed.query:
+                for key, vals in parse_qs(v_parsed.query).items():
+                    query.setdefault(key, []).extend(vals)
+        return path, query
+
+    def do_GET(self) -> None:
+        path, query = self._parse_request_target()
 
         if path.startswith("/api/"):
             self._handle_api("GET", path, query)
@@ -222,18 +254,19 @@ class ExamRequestHandler(BaseHTTPRequestHandler):
             self._serve_static(path)
 
     def do_POST(self) -> None:
-        parsed = urlparse(self.path)
-        self._handle_api("POST", parsed.path, parse_qs(parsed.query))
+        path, query = self._parse_request_target()
+        self._handle_api("POST", path, query)
 
     def do_PUT(self) -> None:
-        parsed = urlparse(self.path)
-        self._handle_api("PUT", parsed.path, parse_qs(parsed.query))
+        path, query = self._parse_request_target()
+        self._handle_api("PUT", path, query)
 
     def do_DELETE(self) -> None:
-        parsed = urlparse(self.path)
-        self._handle_api("DELETE", parsed.path, parse_qs(parsed.query))
+        path, query = self._parse_request_target()
+        self._handle_api("DELETE", path, query)
 
     def _serve_static(self, path: str) -> None:
+        _ensure_db_ready()
         clean_parts = [p for p in path.split("/") if p]
         if any(p in ("..", ".") or p.startswith(".") for p in clean_parts):
             _json_response(self, 404, {"error": "Not found"})
@@ -284,7 +317,13 @@ class ExamRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _handle_api(self, method: str, path: str, query: dict) -> None:
-        self._client_ip = self.client_address[0] if self.client_address else "unknown"
+        _ensure_db_ready()
+        forwarded = self.headers.get("X-Forwarded-For", "") if os.environ.get("VERCEL") else ""
+        self._client_ip = (
+            forwarded.split(",")[0].strip()
+            if forwarded
+            else (self.client_address[0] if self.client_address else "unknown")
+        )
         is_auth_attempt = method == "POST" and path in (
             "/api/auth/google",
             "/api/auth/gmail-signup",
@@ -1775,13 +1814,12 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
     request_queue_size = 64
 
 
+# Vercel Python serverless runtime entrypoint (`server.py` exports `handler`)
+handler = ExamRequestHandler
+
+
 def run_server(host: str = "127.0.0.1", port: int = 8080) -> None:
-    init_db()
-    conn = get_connection()
-    try:
-        recalculate_all_submitted_attempts(conn)
-    finally:
-        conn.close()
+    _ensure_db_ready()
     server = ReusableThreadingHTTPServer((host, port), ExamRequestHandler)
     print(f"Open Book Exam server running at http://{host}:{port}")
     try:

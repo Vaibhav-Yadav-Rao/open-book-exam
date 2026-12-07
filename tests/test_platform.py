@@ -859,6 +859,57 @@ ANSWER: A
             has_bi_q = any(q.get("prompt_alt") for s in parsed["sections"] for q in s["questions"])
             self.assertTrue(has_bi_q, f"{fname} should contain bilingual sample questions")
 
+    def test_11_vercel_entrypoint_and_rewrite_routing(self):
+        # 1. Top-level Vercel handler export
+        self.assertTrue(hasattr(server, "handler"))
+        self.assertTrue(issubclass(server.handler, server.BaseHTTPRequestHandler))
+
+        # 2. VERCEL=1 resolves default DB path to /tmp/exam_platform.db when EXAM_DB_PATH is unset
+        prev_exam_db = os.environ.pop("EXAM_DB_PATH", None)
+        prev_vercel = os.environ.get("VERCEL")
+        try:
+            os.environ["VERCEL"] = "1"
+            self.assertEqual(database.get_db_path(), "/tmp/exam_platform.db")
+
+            # 3. Lazy _ensure_db_ready initializes an unseen DB path safely on cold start
+            lazy_db = os.path.join(os.path.dirname(prev_exam_db or database.DEFAULT_DB_PATH), "lazy_vercel_test.db")
+            if os.path.exists(lazy_db):
+                os.remove(lazy_db)
+            os.environ["EXAM_DB_PATH"] = lazy_db
+            server._INITIALIZED_DB_PATHS.discard(os.path.abspath(lazy_db))
+            server._ensure_db_ready()
+            self.assertTrue(os.path.exists(lazy_db))
+            self.assertIn(os.path.abspath(lazy_db), server._INITIALIZED_DB_PATHS)
+            server._INITIALIZED_DB_PATHS.discard(os.path.abspath(lazy_db))
+            for suffix in ("", "-wal", "-shm"):
+                if os.path.exists(lazy_db + suffix):
+                    os.remove(lazy_db + suffix)
+        finally:
+            if prev_exam_db is not None:
+                os.environ["EXAM_DB_PATH"] = prev_exam_db
+            else:
+                os.environ.pop("EXAM_DB_PATH", None)
+            if prev_vercel is not None:
+                os.environ["VERCEL"] = prev_vercel
+            else:
+                os.environ.pop("VERCEL", None)
+
+        # 4. Vercel rewrite forwarding via __v_path preserves routes, query params, static UI, and traversal blocks
+        st_health, body_health, _ = invoke_handler("GET", "/server?__v_path=/api/health")
+        self.assertEqual(st_health, 200)
+        self.assertEqual(body_health.get("status"), "ok")
+
+        st_scoped, body_scoped, _ = invoke_handler("GET", "/server?__v_path=/api/public/exams?scope=Unit")
+        self.assertEqual(st_scoped, 200)
+        self.assertIsInstance(body_scoped.get("exams"), list)
+
+        st_root, body_root, _ = invoke_handler("GET", "/server?__v_path=/")
+        self.assertEqual(st_root, 200)
+        self.assertIn("<html", str(body_root).lower())
+
+        st_trav, _, _ = invoke_handler("GET", "/server?__v_path=/../.env")
+        self.assertEqual(st_trav, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

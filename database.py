@@ -10,8 +10,22 @@ from auth import hash_password, utc_now_iso
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_platform.db")
 
 
+def get_db_path(db_path: str | None = None) -> str:
+    if db_path:
+        return db_path
+    env_path = os.environ.get("EXAM_DB_PATH", "").strip()
+    if env_path:
+        return env_path
+    if os.environ.get("VERCEL"):
+        return "/tmp/exam_platform.db"
+    return DEFAULT_DB_PATH
+
+
 def get_connection(db_path: str | None = None) -> sqlite3.Connection:
-    path = db_path or os.environ.get("EXAM_DB_PATH") or DEFAULT_DB_PATH
+    path = get_db_path(db_path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path, check_same_thread=False, timeout=10.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL;")
