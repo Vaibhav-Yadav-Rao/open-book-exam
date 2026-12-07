@@ -1,0 +1,309 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Open Book Exam || Futuristic Objective Assessment Platform</title>
+  <link rel="stylesheet" href="/css/styles.css" />
+</head>
+<body>
+  <div class="bg-grid"></div>
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+
+  <!-- Top Navigation -->
+  <header class="navbar" id="main-navbar">
+    <div class="nav-inner">
+      <a href="#home" class="brand" id="nav-brand">
+        <div class="brand-orb">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
+            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+          </svg>
+        </div>
+        <div>
+          <span class="brand-name">Open Book <span>Exam</span></span>
+          <span class="brand-sub">QUANTUM ASSESSMENT ENGINE</span>
+        </div>
+      </a>
+
+      <nav class="nav-links" id="nav-links">
+        <button class="nav-link active" data-nav="home">Overview &amp; Exams</button>
+        <button class="nav-link hidden" data-nav="student-dashboard" id="nav-student-btn">My Quizzes &amp; Results</button>
+        <button class="nav-link hidden" data-nav="admin" id="nav-admin-btn">Admin Console</button>
+      </nav>
+
+      <div class="nav-right-cluster">
+        <button class="btn btn-ghost btn-sm theme-toggle-btn" id="theme-toggle-btn" type="button" title="Switch Dark / Light Mode">
+          <span id="theme-toggle-label">Light Mode</span>
+        </button>
+        <div class="nav-actions" id="nav-auth-area">
+          <button class="btn btn-ghost" id="btn-open-login">Sign In</button>
+          <button class="btn btn-primary" id="btn-open-signup">Get Started</button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- Main Content Views -->
+  <main class="main-shell">
+    <!-- 1. HOMEPAGE VIEW -->
+    <section id="view-home" class="view active">
+      <div class="hero-section">
+        <div class="hero-badge">
+          <span class="pulse-dot"></span>
+          NEXT-GEN OBJECTIVE TESTING &amp; REAL-TIME COHORT ANALYTICS
+        </div>
+        <h1 class="hero-title">
+          Precision Assessments.<br />
+          <span class="gradient-text">Built for Open Book Intelligence.</span>
+        </h1>
+        <p class="hero-subtitle">
+          Open Book Exam delivers bilingual (English &amp; Hindi), randomized multi-section objective examinations with fullscreen proctoring, adaptive per-section timers, live candidate monitoring, unlimited practice drills, and structured bulk import in JSON, CSV, and TXT.
+        </p>
+        <div class="hero-cta">
+          <button class="btn btn-primary btn-lg" id="hero-explore-btn">Browse Live Exams</button>
+          <button class="btn btn-outline btn-lg" id="hero-signup-btn">Create Account</button>
+          <button class="btn btn-outline btn-lg hidden" id="hero-portal-btn">Open My Portal</button>
+        </div>
+
+        <div class="hero-stats" id="home-stats">
+          <div class="stat-pill">
+            <span class="stat-val" id="stat-live-exams">--</span>
+            <span class="stat-lbl">Live Assessments</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-val" id="stat-total-questions">--</span>
+            <span class="stat-lbl">Curated Questions</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-val" id="stat-total-attempts">--</span>
+            <span class="stat-lbl">Evaluated Attempts</span>
+          </div>
+          <div class="stat-pill">
+            <span class="stat-val">5 Modes</span>
+            <span class="stat-lbl">MCQ, Multi, Num, Word, T/F</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- Platform Overview Capabilities -->
+      <div class="section-block">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">ARCHITECTURE OVERVIEW</span>
+            <h2>Engineered for Fair, High-Resolution Evaluation</h2>
+          </div>
+        </div>
+        <div class="feature-grid">
+          <div class="glass-card feature-card">
+            <div class="feature-icon cyan">01</div>
+            <h3>Multi-Section Adaptive Engine</h3>
+            <p>Configure single or multi-section tests with per-section countdowns, shared overall timers, or untimed drills—with independent positive, partial, and negative marking per section.</p>
+          </div>
+          <div class="glass-card feature-card">
+            <div class="feature-icon indigo">02</div>
+            <h3>5 Objective Question Modalities</h3>
+            <p>Each section enforces a dedicated question type: Single Option Correct, Multi-Option Correct (with partial credit), Numerical (with tolerance), One-Word, or True/False.</p>
+          </div>
+          <div class="glass-card feature-card">
+            <div class="feature-icon emerald">03</div>
+            <h3>Fullscreen Proctoring &amp; Bilingual Switch</h3>
+            <p>Dynamic shuffling paired with fullscreen &amp; tab-switch freeze/resume controls for live tests, plus seamless mid-exam English/Hindi switching wherever provided.</p>
+          </div>
+          <div class="glass-card feature-card">
+            <div class="feature-icon violet">04</div>
+            <h3>Deep Time &amp; Peer Analytics</h3>
+            <p>Instant post-exam report featuring full solutions, rank &amp; percentile, question-by-question time utilization, and side-by-side cohort comparison.</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- Live Available Exams Directory -->
+      <div class="section-block" id="home-exams-anchor">
+        <div class="section-head">
+          <div>
+            <span class="eyebrow">EXAMINATION DIRECTORY</span>
+            <h2>Available Tests &amp; Assessments</h2>
+          </div>
+          <div class="filter-bar" id="home-filter-bar">
+            <input type="text" id="home-search" class="input-ctrl" placeholder="Search exams or subjects..." />
+            <select id="home-filter-subject" class="input-ctrl">
+              <option value="">All Subjects</option>
+            </select>
+            <select id="home-filter-scope" class="input-ctrl">
+              <option value="">All Scopes</option>
+              <option value="Chapter">Chapter</option>
+              <option value="Unit">Unit</option>
+              <option value="Complete Test">Complete Test</option>
+            </select>
+            <select id="home-filter-level" class="input-ctrl">
+              <option value="">All Levels</option>
+              <option value="Basic">Basic</option>
+              <option value="Advance">Advance</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="exam-grid" id="home-exam-list">
+          <div class="loading-box">Loading available examinations...</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. STUDENT / GMAIL USER DASHBOARD VIEW -->
+    <section id="view-student-dashboard" class="view">
+      <div class="page-header">
+        <div>
+          <span class="eyebrow">CANDIDATE PORTAL</span>
+          <h2 id="student-welcome-title">Available Quizzes &amp; Performance</h2>
+          <p class="muted" id="student-profile-meta"></p>
+        </div>
+        <div class="tab-pills">
+          <button class="tab-pill active" data-stu-tab="live" id="stu-tab-btn-live">My Live Tests</button>
+          <button class="tab-pill" data-stu-tab="practice" id="stu-tab-btn-practice">Practice &amp; Attempted</button>
+          <button class="tab-pill" data-stu-tab="results" id="stu-tab-btn-results">My Results</button>
+        </div>
+      </div>
+
+      <div id="stu-tab-catalog">
+        <div class="filter-bar mb-20">
+          <input type="text" id="stu-search" class="input-ctrl" placeholder="Search quizzes or category..." />
+          <select id="stu-filter-subject" class="input-ctrl"><option value="">All Subjects</option></select>
+          <select id="stu-filter-scope" class="input-ctrl">
+            <option value="">All Scopes</option>
+            <option value="Chapter">Chapter</option>
+            <option value="Unit">Unit</option>
+            <option value="Complete Test">Complete Test</option>
+          </select>
+          <select id="stu-filter-level" class="input-ctrl">
+            <option value="">All Levels</option>
+            <option value="Basic">Basic</option>
+            <option value="Advance">Advance</option>
+          </select>
+        </div>
+        <div id="stu-catalog-banner" class="demo-hint mb-12 hidden" style="margin-top:0"></div>
+        <div class="exam-grid" id="stu-exam-list"></div>
+      </div>
+
+      <div id="stu-tab-history" class="hidden">
+        <div class="glass-card" id="stu-history-list"></div>
+      </div>
+    </section>
+
+    <!-- 3. EXAM BRIEFING VIEW -->
+    <section id="view-exam-briefing" class="view">
+      <div id="exam-briefing-content"></div>
+    </section>
+
+    <!-- 4. LIVE EXAM RUNNER VIEW -->
+    <section id="view-exam-runner" class="view">
+      <div id="exam-runner-content"></div>
+    </section>
+
+    <!-- 5. RESULT, SOLUTIONS, RANKINGS & PEER COMPARISON VIEW -->
+    <section id="view-result" class="view">
+      <div id="result-content"></div>
+    </section>
+
+    <!-- 6. ADMIN CONSOLE VIEW -->
+    <section id="view-admin" class="view">
+      <div class="page-header">
+        <div>
+          <span class="eyebrow">ADMINISTRATIVE COMMAND CENTER</span>
+          <h2>Exam Engine, Question Formats &amp; Cohort Analytics</h2>
+        </div>
+        <div class="tab-pills" id="admin-tabs">
+          <button class="tab-pill active" data-adm-tab="overview">Overview</button>
+          <button class="tab-pill" data-adm-tab="exams">Exams &amp; Builder</button>
+          <button class="tab-pill" data-adm-tab="import">Bulk Import &amp; Formats</button>
+          <button class="tab-pill" data-adm-tab="students">Students &amp; Categories</button>
+          <button class="tab-pill" data-adm-tab="live-candidates" id="admin-live-tab-btn">Live Test Monitor</button>
+          <button class="tab-pill" data-adm-tab="analytics">Result Analytics</button>
+          <button class="tab-pill" data-adm-tab="proctoring" id="admin-proctor-tab-btn">Proctoring Monitor</button>
+        </div>
+      </div>
+      <div id="admin-content"></div>
+    </section>
+  </main>
+
+  <!-- Auth Modal -->
+  <div class="modal-backdrop hidden" id="auth-modal">
+    <div class="modal-card auth-modal-card">
+      <button class="modal-close" id="close-auth-modal">&times;</button>
+      <div class="auth-header">
+        <div class="auth-mode-switch">
+          <button class="mode-btn active" id="auth-mode-login">Sign In</button>
+          <button class="mode-btn" id="auth-mode-signup">Sign Up</button>
+        </div>
+        <div class="auth-role-tabs">
+          <button class="role-tab active" data-auth-role="gmail">Gmail User</button>
+          <button class="role-tab" data-auth-role="student">Student ID</button>
+          <button class="role-tab" data-auth-role="admin">Admin</button>
+        </div>
+      </div>
+
+      <div id="auth-form-container"></div>
+    </div>
+  </div>
+
+  <!-- Generic Modal -->
+  <div class="modal-backdrop hidden" id="generic-modal">
+    <div class="modal-card generic-modal-card">
+      <button class="modal-close" id="close-generic-modal">&times;</button>
+      <div id="generic-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- In-Window Confirm / Dialog Modal -->
+  <div class="modal-backdrop hidden" id="confirm-modal">
+    <div class="modal-card confirm-modal-card">
+      <div class="confirm-icon" id="confirm-modal-icon">!</div>
+      <h3 id="confirm-modal-title" style="margin:0 0 8px">Confirm Action</h3>
+      <p id="confirm-modal-message" class="muted" style="margin:0 0 22px; font-size:0.94rem"></p>
+      <div style="display:flex; justify-content:flex-end; gap:10px; flex-wrap:wrap;">
+        <button class="btn btn-ghost" id="confirm-modal-cancel" type="button">Cancel</button>
+        <button class="btn btn-primary" id="confirm-modal-ok" type="button">Proceed</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fullscreen Gate / Immediate Exit Warning Overlay -->
+  <div class="modal-backdrop hidden" id="fullscreen-gate-overlay">
+    <div class="modal-card confirm-modal-card" style="max-width:500px; text-align:center;">
+      <div class="confirm-icon danger" style="margin:0 auto 14px;" id="fs-gate-icon">!</div>
+      <h3 id="fs-gate-title" style="margin:0 0 10px">Fullscreen Mode Required</h3>
+      <p id="fs-gate-msg" class="muted" style="margin:0 0 18px; font-size:0.94rem"></p>
+      <div id="fs-gate-countdown" class="mono" style="font-size:1.35rem; font-weight:800; color:var(--rose); margin-bottom:18px;"></div>
+      <button class="btn btn-primary btn-lg w-full" id="fs-gate-btn" type="button">Enter Fullscreen &amp; Continue</button>
+    </div>
+  </div>
+
+  <!-- Flashing Freeze Overlay (Unfair Means Lock Screen) -->
+  <div class="freeze-overlay hidden" id="proctor-freeze-overlay">
+    <div class="freeze-card">
+      <div class="freeze-badge">EXAMINATION FROZEN • UNFAIR MEANS DETECTED</div>
+      <h2 id="freeze-reason-title" style="margin:12px 0 8px; color:#fecdd3;">Tab Switching / Unfair Means Detected</h2>
+      <p id="freeze-reason-detail" style="margin:0 0 18px; color:#e2e8f0; font-size:0.96rem;"></p>
+      <div class="freeze-timer-box">
+        <span class="muted" style="font-size:0.78rem; letter-spacing:0.1em; display:block;">REMAINING EXAM TIME</span>
+        <strong id="freeze-remaining-clock" class="mono" style="font-size:2rem; color:#fda4af;">--:--</strong>
+      </div>
+      <p id="freeze-status-note" style="font-size:0.86rem; color:#cbd5e1; margin:16px 0 0;">
+        Your answers and remaining time have been locked. Please wait for the Administrator to review and either <strong>Resume</strong> or <strong>Finish</strong> your test. If no action is taken before the timer expires, your test will auto-submit.
+      </p>
+      <div id="freeze-resumed-actions" class="hidden" style="margin-top:20px;">
+        <button class="btn btn-primary btn-lg w-full" id="freeze-resume-btn" type="button">Administrator Approved — Resume in Fullscreen</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notifications -->
+  <div class="toast-container" id="toast-container"></div>
+
+  <script src="/js/api.js"></script>
+  <script src="/js/student.js"></script>
+  <script src="/js/admin.js"></script>
+  <script src="/js/app.js"></script>
+</body>
+</html>

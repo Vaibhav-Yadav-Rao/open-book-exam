@@ -1,0 +1,864 @@
+"""Comprehensive end-to-end API and unit tests for Open Book Exam."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT_DIR)
+
+import database  # noqa: E402
+import parsers  # noqa: E402
+import server  # noqa: E402
+
+
+class _MockSocket:
+    def __init__(self, raw_request: bytes):
+        self._rfile = io.BytesIO(raw_request)
+        self._wfile = io.BytesIO()
+
+    def makefile(self, mode, *args, **kwargs):
+        if "r" in mode:
+            return self._rfile
+        return self._wfile
+
+    def sendall(self, data: bytes):
+        self._wfile.write(data)
+
+
+def invoke_handler(method: str, path: str, body=None, token: str | None = None):
+    payload_bytes = json.dumps(body).encode("utf-8") if body is not None else b""
+    lines = [
+        f"{method} {path} HTTP/1.1",
+        "Host: 127.0.0.1:8080",
+        "Content-Type: application/json",
+        f"Content-Length: {len(payload_bytes)}",
+    ]
+    if token:
+        lines.append(f"Authorization: Bearer {token}")
+    raw_req = ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + payload_bytes
+
+    sock = _MockSocket(raw_req)
+    server.ExamRequestHandler(sock, ("127.0.0.1", 0), None)
+    raw_resp = sock._wfile.getvalue().decode("utf-8", errors="replace")
+    header_part, _, body_part = raw_resp.partition("\r\n\r\n")
+    status_line = header_part.splitlines()[0]
+    status_code = int(status_line.split(" ")[1])
+    try:
+        data = json.loads(body_part)
+    except Exception:
+        data = body_part
+    return status_code, data, header_part
+
+
+class TestOpenBookExamPlatform(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp_dir = tempfile.TemporaryDirectory()
+        cls.db_path = os.path.join(cls.tmp_dir.name, "test_exam.db")
+        cls._orig_env = dict(os.environ)
+
+        os.environ["EXAM_DB_PATH"] = cls.db_path
+        os.environ["ADMIN_SETUP_KEY"] = "TEST-ADMIN-KEY-999"
+        os.environ["ADMIN_NAME"] = "Test Admin"
+        os.environ["ADMIN_EMAIL"] = "testadmin@example.com"
+        os.environ["ADMIN_PASSWORD"] = "TestAdminPass!1"
+        os.environ["GOOGLE_CLIENT_ID"] = "test-google-client-id.apps.googleusercontent.com"
+
+        database.init_db(cls.db_path)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.environ.clear()
+        os.environ.update(cls._orig_env)
+        cls.tmp_dir.cleanup()
+
+    def api(self, method: str, path: str, body=None, token: str | None = None):
+        status, data, _ = invoke_handler(method, path, body=body, token=token)
+        return status, data
+
+    def test_01_health_config_and_auth_flows(self):
+        # Health & config endpoints + security headers
+        status, health, hdrs = invoke_handler("GET", "/api/health")
+        self.assertEqual(status, 200)
+        self.assertEqual(health["status"], "ok")
+        self.assertIn("X-Content-Type-Options: nosniff", hdrs)
+        self.assertIn("X-Frame-Options: DENY", hdrs)
+
+        status, cfg = self.api("GET", "/api/auth/config")
+        self.assertEqual(status, 200)
+        self.assertTrue(cfg["google_enabled"])
+        self.assertEqual(cfg["google_client_id"], "test-google-client-id.apps.googleusercontent.com")
+
+        # 1. Gmail signup requires valid gmail + password >= 6 chars
+        status, _ = self.api("POST", "/api/auth/gmail-signup", {"username": "tester", "gmail": "user@yahoo.com", "password": "secret12"})
+        self.assertEqual(status, 400)
+        status, _ = self.api("POST", "/api/auth/gmail-signup", {"username": "tester", "gmail": "maya.dev@gmail.com", "password": "123"})
+        self.assertEqual(status, 400)
+
+        status, gm = self.api("POST", "/api/auth/gmail-signup", {"username": "maya_dev", "gmail": "maya.dev@gmail.com", "password": "secret12"})
+        self.assertEqual(status, 201)
+        self.assertEqual(gm["user"]["role"], "gmail_user")
+
+        # Wrong password rejected; right password succeeds
+        status, _ = self.api("POST", "/api/auth/gmail-login", {"gmail": "maya.dev@gmail.com", "password": "wrong"})
+        self.assertEqual(status, 401)
+        status, gm_login = self.api("POST", "/api/auth/gmail-login", {"gmail": "maya.dev@gmail.com", "password": "secret12"})
+        self.assertEqual(status, 200)
+        self.assertTrue(gm_login["token"])
+
+        # 2. Real Google OAuth verification flow (mocking Google tokeninfo HTTPS call)
+        mock_google_resp = io.BytesIO(json.dumps({
+            "aud": "test-google-client-id.apps.googleusercontent.com",
+            "iss": "https://accounts.google.com",
+            "email": "oauth.learner@gmail.com",
+            "email_verified": "true",
+            "name": "OAuth Learner",
+            "sub": "1122334455",
+            "exp": "9999999999",
+        }).encode("utf-8"))
+        mock_google_resp.__enter__ = lambda s: s
+        mock_google_resp.__exit__ = lambda s, *a: False
+
+        with patch("urllib.request.urlopen", return_value=mock_google_resp):
+            status, g_res = self.api("POST", "/api/auth/google", {"credential": "valid.mock.jwt.token.string.here"})
+        self.assertEqual(status, 201)
+        self.assertEqual(g_res["user"]["email"], "oauth.learner@gmail.com")
+        self.assertEqual(g_res["user"]["role"], "gmail_user")
+
+        # Google-only account cannot log in via empty password on password form
+        status, _ = self.api("POST", "/api/auth/gmail-login", {"gmail": "oauth.learner@gmail.com", "password": ""})
+        self.assertEqual(status, 401)
+
+        # 3. Admin login + Admin pre-inserts student -> Student activates without Gmail
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        # Admin inserts student ID + batch + key (without filling student name)
+        status, stu_ins = self.api("POST", "/api/admin/students", {
+            "student_id": "STU-TEST-101",
+            "registration_key": "KEY-TEST-101",
+            "class_name": "CS-1",
+            "section_name": "A",
+            "campus_type": "In-Campus",
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        self.assertEqual(stu_ins["user"]["registration_key"], "KEY-TEST-101")
+
+        # Unknown student blocked
+        status, _ = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "UNKNOWN-999", "full_name": "Nobody", "registration_key": "KEY-TEST-101", "password": "Password1"
+        })
+        self.assertEqual(status, 404)
+
+        # Wrong registration key blocked
+        status, _ = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "STU-TEST-101", "full_name": "Student One", "registration_key": "WRONG-KEY", "password": "MyPassword1"
+        })
+        self.assertEqual(status, 403)
+
+        # Pre-inserted student activates without Gmail by entering Student ID, Full Name, Key, and Password
+        status, stu = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "STU-TEST-101",
+            "full_name": "Test Student One",
+            "registration_key": "KEY-TEST-101",
+            "password": "MyPassword1",
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(stu["user"]["username"], "Test Student One")
+        self.assertIsNone(stu["user"]["email"])
+
+        # Re-activating fails; login succeeds
+        status, _ = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "STU-TEST-101", "full_name": "Test Student One", "registration_key": "KEY-TEST-101", "password": "MyPassword1"
+        })
+        self.assertEqual(status, 409)
+        status, _ = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+
+        # 4. Admin signup blocked without key; succeeds with valid key
+        status, _ = self.api("POST", "/api/auth/admin-signup", {
+            "username": "Hacker", "email": "h@test.com", "password": "Password123", "admin_key": "WRONG-KEY"
+        })
+        self.assertEqual(status, 403)
+        status, adm2 = self.api("POST", "/api/auth/admin-signup", {
+            "username": "Second Admin", "email": "adm2@example.com", "password": "Password123", "admin_key": "TEST-ADMIN-KEY-999"
+        })
+        self.assertEqual(status, 201)
+        self.assertEqual(adm2["user"]["role"], "admin")
+
+    def test_02_parsers_and_section_type_enforcement(self):
+        for fmt, fname in [("json", "sample_exam.json"), ("csv", "sample_questions.csv"), ("txt", "sample_exam.txt")]:
+            fpath = os.path.join(ROOT_DIR, "sample_formats", fname)
+            with open(fpath, "r", encoding="utf-8") as f:
+                content = f.read()
+            if fmt == "json":
+                parsed = parsers.parse_json_payload(content)
+            elif fmt == "csv":
+                parsed = parsers.parse_csv_payload(content)
+            else:
+                parsed = parsers.parse_txt_payload(content)
+            self.assertEqual(parsed["mode"], "full_exam")
+            self.assertGreaterEqual(len(parsed["sections"]), 2)
+
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        status, ex_res = self.api("POST", "/api/admin/exams", {
+            "title": "Enforcement Test Exam",
+            "subject": "Logic",
+            "scope": "Chapter",
+            "level": "Basic",
+            "timing_mode": "overall",
+            "total_time_seconds": 300,
+            "status": "draft",
+            "sections": [
+                {"title": "MCQ Only", "question_type": "single_choice", "marks_per_question": 4, "negative_marks": 1}
+            ],
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        sec_id = ex_res["exam"]["sections"][0]["id"]
+
+        status, _ = self.api("POST", f"/api/admin/sections/{sec_id}/questions", {
+            "question_type": "numerical",
+            "prompt": "2+2?",
+            "correct_answer": "4",
+        }, token=adm_token)
+        self.assertEqual(status, 400)
+
+        for fmt, fname in [("txt", "sample_exam.txt"), ("json", "sample_exam.json"), ("csv", "sample_questions.csv")]:
+            with open(os.path.join(ROOT_DIR, "sample_formats", fname), "r", encoding="utf-8") as f:
+                content = f.read()
+            status, imp = self.api("POST", "/api/admin/import/commit", {"format": fmt, "content": content}, token=adm_token)
+            self.assertEqual(status, 201)
+            self.assertGreaterEqual(imp["inserted_questions"], 2)
+
+    def test_03_exam_randomization_grading_and_analytics(self):
+        status, stu = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+        token = stu["token"]
+
+        status, pub = self.api("GET", "/api/public/exams")
+        self.assertEqual(status, 200)
+        self.assertGreaterEqual(len(pub["exams"]), 3)
+
+        status, attempt = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=token)
+        self.assertEqual(status, 200)
+        attempt_id = attempt["attempt_id"]
+        exam = attempt["exam"]
+        self.assertEqual(len(exam["sections"]), 5)
+
+        for sec in exam["sections"]:
+            for q in sec["questions"]:
+                self.assertNotIn("correct_answer", q)
+                self.assertNotIn("solution", q)
+
+        conn = database.get_connection(self.db_path)
+        q_rows = conn.execute("SELECT id, section_id, question_type, correct_answer_json FROM questions WHERE exam_id = 1").fetchall()
+        conn.close()
+
+        answers = {}
+        q_times = {}
+        for qr in q_rows:
+            qid = str(qr["id"])
+            q_times[qid] = 25
+            qt = qr["question_type"]
+            corr = json.loads(qr["correct_answer_json"])
+            if qt in ("single_choice", "multi_choice"):
+                answers[qid] = corr
+            elif qt == "numerical":
+                answers[qid] = str(corr["value"])
+            elif qt == "one_word":
+                answers[qid] = corr[0].upper()
+            elif qt == "true_false":
+                answers[qid] = "False" if corr == "True" else "True"
+
+        status, result = self.api("POST", f"/api/attempts/{attempt_id}/submit", {
+            "answers": answers,
+            "question_times": q_times,
+            "total_time_spent_seconds": 275,
+        }, token=token)
+        self.assertEqual(status, 200)
+
+        self.assertEqual(result["summary"]["total_score"], 35.0)
+        self.assertEqual(result["summary"]["negative_deducted"], 1.0)
+        self.assertEqual(result["summary"]["correct_count"], 9)
+        self.assertEqual(result["summary"]["incorrect_count"], 2)
+        self.assertEqual(len(result["solutions"]), 11)
+
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        status, ana = self.api("GET", "/api/admin/analytics/exams/1?campus_type=In-Campus", token=adm["token"])
+        self.assertEqual(status, 200)
+        self.assertTrue(all(a["campus_type"] == "In-Campus" for a in ana["attempts"]))
+
+    def test_04_static_homepage_serving(self):
+        status, raw_resp, hdrs = invoke_handler("GET", "/")
+        self.assertEqual(status, 200)
+        self.assertIn("Open Book", raw_resp)
+        self.assertIn("X-Content-Type-Options: nosniff", hdrs)
+
+    def test_05_partial_marking_admin_restrictions_blocking_and_recalc(self):
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        status, _ = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=adm_token)
+        self.assertEqual(status, 403)
+
+        status, ex_res = self.api("POST", "/api/admin/exams", {
+            "title": "Partial & Recalc Exam",
+            "subject": "CS",
+            "scope": "Chapter",
+            "level": "Basic",
+            "timing_mode": "unrestricted",
+            "status": "live",
+            "sections": [
+                {"title": "Multi Section", "question_type": "multi_choice", "marks_per_question": 1.0, "negative_marks": 0.25}
+            ],
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        eid = ex_res["exam"]["id"]
+        sid = ex_res["exam"]["sections"][0]["id"]
+
+        opts = [{"id": "A", "text": "Opt 1"}, {"id": "B", "text": "Opt 2"}, {"id": "C", "text": "Opt 3"}, {"id": "D", "text": "Opt 4"}]
+        status, q1_res = self.api("POST", f"/api/admin/sections/{sid}/questions", {
+            "question_type": "multi_choice", "prompt": "Q1", "options": opts, "correct_answer": ["A", "C"]
+        }, token=adm_token)
+        q1_id = q1_res["exam"]["sections"][0]["questions"][0]["id"]
+
+        status, q2_res = self.api("POST", f"/api/admin/sections/{sid}/questions", {
+            "question_type": "multi_choice", "prompt": "Q2", "options": opts, "correct_answer": ["A", "C"]
+        }, token=adm_token)
+        q2_id = [q["id"] for q in q2_res["exam"]["sections"][0]["questions"] if q["id"] != q1_id][0]
+
+        status, q3_res = self.api("POST", f"/api/admin/sections/{sid}/questions", {
+            "question_type": "multi_choice", "prompt": "Q3", "options": opts, "correct_answer": ["A", "C"]
+        }, token=adm_token)
+        q3_id = [q["id"] for q in q3_res["exam"]["sections"][0]["questions"] if q["id"] not in (q1_id, q2_id)][0]
+
+        status, stu = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+        stu_token = stu["token"]
+        stu_uid = stu["user"]["id"]
+
+        status, att = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=stu_token)
+        att_id = att["attempt_id"]
+
+        status, res = self.api("POST", f"/api/attempts/{att_id}/submit", {
+            "answers": {str(q1_id): ["A", "C"], str(q2_id): ["A"], str(q3_id): ["A", "D"]},
+            "total_time_spent_seconds": 60,
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(res["summary"]["total_score"], 1.0)
+        self.assertEqual(res["summary"]["max_score"], 3.0)
+
+        # Admin removes Q3 -> result recalculates to 1.25 / 2.0
+        status, _ = self.api("DELETE", f"/api/admin/questions/{q3_id}", token=adm_token)
+        self.assertEqual(status, 200)
+        status, res_after = self.api("GET", f"/api/attempts/{att_id}/result", token=stu_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(res_after["summary"]["total_score"], 1.25)
+        self.assertEqual(res_after["summary"]["max_score"], 2.0)
+
+        # Admin blocks & unblocks student
+        status, _ = self.api("PUT", f"/api/admin/students/{stu_uid}", {"is_blocked": True, "block_reason": "Rule violation"}, token=adm_token)
+        self.assertEqual(status, 200)
+        status, _ = self.api("GET", "/api/auth/me", token=stu_token)
+        self.assertEqual(status, 401)
+        status, _ = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 403)
+
+        status, _ = self.api("PUT", f"/api/admin/students/{stu_uid}", {"is_blocked": False}, token=adm_token)
+        self.assertEqual(status, 200)
+        status, _ = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+
+    def test_06_attempt_limits_and_proctor_logging(self):
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        status, stu = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+        stu_token = stu["token"]
+        stu_uid = stu["user"]["id"]
+
+        # Exam 1 already has 1 submitted attempt from test_03 and default max_attempts == 1 -> second attempt MUST be blocked (403)
+        status, err_res = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 403)
+        self.assertIn("Attempt limit reached", err_res["error"])
+
+        # Admin checks attempt-limits endpoint and grants selected user override = 2
+        status, lim_data = self.api("GET", "/api/admin/exams/1/attempt-limits", token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(lim_data["max_attempts"], 1)
+
+        status, upd_ov = self.api("PUT", "/api/admin/exams/1/attempt-limits", {
+            "user_ids": [stu_uid],
+            "user_max_attempts": 2,
+        }, token=adm_token)
+        self.assertEqual(status, 200)
+
+        # Student can now start attempt #2 and submit with proctor violation log
+        status, att2 = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 200)
+        att2_id = att2["attempt_id"]
+
+        status, sub2 = self.api("POST", f"/api/attempts/{att2_id}/submit", {
+            "answers": {},
+            "proctor_warnings": 2,
+            "auto_submitted_reason": "Proctoring violation: Repeated tab or application switch detected.",
+            "total_time_spent_seconds": 12,
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(sub2["summary"]["proctor_warnings"], 2)
+        self.assertIn("Repeated tab", sub2["summary"]["auto_submitted_reason"])
+
+        # Attempt #3 is blocked again (2/2 used)
+        status, _ = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 403)
+
+        # Admin raises global attempt limit to 0 (unlimited) -> student can start attempt #3 if override cleared
+        status, _ = self.api("PUT", "/api/admin/exams/1/attempt-limits", {
+            "global_max_attempts": 0,
+            "clear_overrides": True,
+        }, token=adm_token)
+        self.assertEqual(status, 200)
+        status, att3 = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 200)
+
+    def test_07_proctoring_freeze_admin_resume_finish_and_timeout(self):
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        status, stu = self.api("POST", "/api/auth/student-login", {"student_id": "STU-TEST-101", "password": "MyPassword1"})
+        self.assertEqual(status, 200)
+        stu_token = stu["token"]
+
+        # Start timed Exam 2 (900s overall)
+        status, att = self.api("POST", "/api/exams/2/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 200)
+        att_id = att["attempt_id"]
+        first_q = att["exam"]["sections"][0]["questions"][0]
+        qid_str = str(first_q["id"])
+        chosen = first_q["options"][0]["id"]
+
+        # Freeze attempt (simulating >15s or 2nd violation) with 120s spent -> 780s remaining
+        status, frz = self.api("POST", f"/api/attempts/{att_id}/freeze", {
+            "reason": "Tab switching detected - Unfair means",
+            "answers": {qid_str: chosen},
+            "total_time_spent_seconds": 120,
+            "proctor_warnings": 2,
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(frz["is_frozen"])
+        self.assertLessEqual(frz["remaining_seconds"], 780)
+        self.assertGreater(frz["remaining_seconds"], 770)
+
+        # Student cannot save answers or submit while frozen before timer runs out
+        status, _ = self.api("POST", f"/api/attempts/{att_id}/save", {"answers": {qid_str: "D"}}, token=stu_token)
+        self.assertEqual(status, 403)
+        status, _ = self.api("POST", f"/api/attempts/{att_id}/submit", {}, token=stu_token)
+        self.assertEqual(status, 403)
+
+        # Admin sees frozen attempt in Proctoring Monitor
+        status, proc = self.api("GET", "/api/admin/proctoring", token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(any(f["attempt_id"] == att_id for f in proc["frozen"]))
+
+        # Admin clicks RESUME -> exact 120s elapsed (780s remaining) & retained answer restored!
+        status, res_att = self.api("POST", f"/api/admin/attempts/{att_id}/resume", {}, token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertFalse(res_att["is_frozen"])
+        self.assertEqual(res_att["total_time_spent_seconds"], 120)
+        self.assertEqual(res_att["resume_count"], 1)
+
+        # Resuming attempt payload retains the student's saved answer
+        status, reloaded = self.api("POST", "/api/exams/2/start", {"force_new": False}, token=stu_token)
+        self.assertEqual(status, 200)
+        reloaded_q = next(q for q in reloaded["exam"]["sections"][0]["questions"] if q["id"] == first_q["id"])
+        self.assertEqual(reloaded_q["user_answer"], chosen)
+
+        # Freeze again and Admin clicks FINISH -> instant submit!
+        status, _ = self.api("POST", f"/api/attempts/{att_id}/freeze", {
+            "reason": "Window minimized - Unfair means",
+            "total_time_spent_seconds": 150,
+            "proctor_warnings": 2,
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+        status, fin = self.api("POST", f"/api/admin/attempts/{att_id}/finish", {}, token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertIn("Finished by Administrator", fin["summary"]["auto_submitted_reason"])
+
+        # Test auto-submit when frozen timer expires with no admin action
+        status, _ = self.api("PUT", "/api/admin/exams/2/attempt-limits", {"global_max_attempts": 0}, token=adm_token)
+        self.assertEqual(status, 200)
+        status, att_exp = self.api("POST", "/api/exams/2/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 200)
+        att_exp_id = att_exp["attempt_id"]
+        status, _ = self.api("POST", f"/api/attempts/{att_exp_id}/freeze", {
+            "reason": "Tab switch timeout check",
+            "total_time_spent_seconds": 900,  # 0s remaining!
+            "proctor_warnings": 2,
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+        status, live_exp = self.api("GET", f"/api/attempts/{att_exp_id}/status", token=stu_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(live_exp["status"], "submitted")
+        self.assertIn("Timer expired while frozen", live_exp["auto_submitted_reason"])
+
+    def test_08_lifecycle_practice_categories_live_monitor_and_matrix_analytics(self):
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        # Create CS-category student and non-CS student
+        status, _ = self.api("POST", "/api/admin/students", {
+            "student_id": "CS-STU-01",
+            "registration_key": "KEY-CS01",
+            "category_tag": "Computer Science",
+            "campus_type": "In-Campus",
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        status, cs_signup = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "CS-STU-01",
+            "registration_key": "KEY-CS01",
+            "full_name": "Ada Lovelace",
+            "password": "PassWord1",
+        })
+        self.assertEqual(status, 200)
+        cs_token = cs_signup["token"]
+
+        status, phy_signup = self.api("POST", "/api/auth/gmail-signup", {
+            "username": "Albert Physics",
+            "email": "albert.phy@gmail.com",
+            "password": "PassWord1",
+        })
+        self.assertEqual(status, 201)
+        phy_token = phy_signup["token"]
+
+        # 1. Create an UNPUBLISHED exam targeted to Computer Science
+        status, ex_res = self.api("POST", "/api/admin/exams", {
+            "title": "Algorithms Live Assessment",
+            "subject": "Algorithms",
+            "scope": "Unit",
+            "level": "Advance",
+            "timing_mode": "overall",
+            "total_time_seconds": 600,
+            "status": "unpublished",
+            "target_category": "Computer Science",
+            "sections": [{"title": "MCQ Sec", "question_type": "single_choice", "marks_per_question": 4, "negative_marks": 1}],
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        eid = ex_res["exam"]["id"]
+        sid = ex_res["exam"]["sections"][0]["id"]
+        self.assertEqual(ex_res["exam"]["status"], "draft")
+        self.assertEqual(ex_res["exam"]["lifecycle"], "unpublished")
+
+        status, q1 = self.api("POST", f"/api/admin/sections/{sid}/questions", {
+            "prompt": "Binary search time complexity?",
+            "options": [{"id": "A", "text": "O(n)"}, {"id": "B", "text": "O(log n)"}, {"id": "C", "text": "O(n^2)"}],
+            "correct_answer": "B",
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        q1_id = q1["exam"]["sections"][0]["questions"][0]["id"]
+        status, q2 = self.api("POST", f"/api/admin/sections/{sid}/questions", {
+            "prompt": "BFS uses which structure?",
+            "options": [{"id": "A", "text": "Stack"}, {"id": "B", "text": "Queue"}],
+            "correct_answer": "B",
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+
+        # Unpublished exam is hidden from CS student & non-CS student
+        status, cs_live = self.api("GET", "/api/public/exams?mode=live", token=cs_token)
+        self.assertFalse(any(e["id"] == eid for e in cs_live["exams"]))
+        status, _ = self.api("POST", f"/api/practice/{eid}/start", {}, token=cs_token)
+        self.assertEqual(status, 403)
+
+        # 2. Admin marks exam LIVE
+        status, upd = self.api("PUT", f"/api/admin/exams/{eid}", {"status": "live"}, token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(upd["exam"]["lifecycle"], "live")
+
+        # CS student sees it in Live tab; non-CS user sees it ONLY in Practice tab (blocked from live start)
+        status, cs_live = self.api("GET", "/api/public/exams?mode=live", token=cs_token)
+        self.assertTrue(any(e["id"] == eid for e in cs_live["exams"]))
+        status, phy_live = self.api("GET", "/api/public/exams?mode=live", token=phy_token)
+        self.assertFalse(any(e["id"] == eid for e in phy_live["exams"]))
+        status, phy_prac = self.api("GET", "/api/public/exams?mode=practice", token=phy_token)
+        self.assertTrue(any(e["id"] == eid for e in phy_prac["exams"]))
+        status, _ = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=phy_token)
+        self.assertEqual(status, 403)
+
+        # Non-CS user can practice the published category test with no DB storage or rank
+        status, p_sess = self.api("POST", f"/api/practice/{eid}/start", {}, token=phy_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(p_sess["practice_mode"])
+        self.assertFalse(p_sess["proctoring_enabled"])
+        status, p_eval = self.api("POST", f"/api/practice/{eid}/evaluate", {
+            "answers": {str(q1_id): "B"},
+            "total_time_spent_seconds": 35,
+            "question_order": p_sess["question_order"],
+            "option_order": p_sess["option_order"],
+        }, token=phy_token)
+        self.assertEqual(status, 200)
+        self.assertTrue(p_eval["is_practice"])
+        self.assertIsNone(p_eval["ranking"])
+        self.assertEqual(p_eval["summary"]["total_score"], 4.0)
+        # Confirm ZERO DB attempts stored for Albert Physics
+        status, phy_hist = self.api("GET", "/api/student/attempts", token=phy_token)
+        self.assertEqual(len(phy_hist["attempts"]), 0)
+
+        # 3. CS student starts live exam -> appears in Admin Live Test Monitor with stats!
+        status, live_att = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=cs_token)
+        self.assertEqual(status, 200)
+        att_id = live_att["attempt_id"]
+        status, _ = self.api("POST", f"/api/attempts/{att_id}/save", {
+            "answers": {str(q1_id): "B"},
+            "review_flags": {str(q1_id): True},
+            "question_times": {str(q1_id): 14},
+            "section_times": {str(sid): 22},
+            "total_time_spent_seconds": 22,
+            "current_section_index": 0,
+        }, token=cs_token)
+        self.assertEqual(status, 200)
+
+        status, mon = self.api("GET", "/api/admin/live-candidates", token=adm_token)
+        self.assertEqual(status, 200)
+        cand = next(c for c in mon["candidates"] if c["attempt_id"] == att_id)
+        self.assertEqual(cand["username"], "Ada Lovelace")
+        self.assertEqual(cand["overall_remaining_seconds"], 578)
+        self.assertEqual(cand["attempted_count"], 1)
+        self.assertEqual(cand["marked_for_review_count"], 1)
+        self.assertEqual(cand["unattempted_count"], 1)
+
+        # CS student submits -> exam stays LIVE (Req #6: does NOT auto-move to Practice!)
+        status, sub = self.api("POST", f"/api/attempts/{att_id}/submit", {
+            "answers": {str(q1_id): "B"},
+            "question_times": {str(q1_id): 18},
+            "total_time_spent_seconds": 25,
+        }, token=cs_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(sub["summary"]["total_score"], 4.0)
+        status, _ = self.api("POST", f"/api/practice/{eid}/start", {}, token=cs_token)
+        self.assertEqual(status, 403)
+
+        # 4. Admin Question Option Matrix + Concise Candidate Drilldown (Reqs #7 & #8)
+        status, ana = self.api("GET", f"/api/admin/analytics/exams/{eid}", token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(len(ana["question_analysis"]), 2)
+        q1_ana = next(q for q in ana["question_analysis"] if q["question_id"] == q1_id)
+        b_opt = next(o for o in q1_ana["option_breakdown"] if o["option_id"] == "B")
+        self.assertEqual(b_opt["count"], 1)
+        self.assertTrue(b_opt["is_correct"])
+
+        status, concise = self.api("GET", f"/api/admin/attempts/{att_id}/concise", token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertEqual(concise["username"], "Ada Lovelace")
+        self.assertEqual(len(concise["rows"]), 2)
+        self.assertIn("O(log n)", concise["rows"][0]["selected_answer"])
+        self.assertEqual(concise["rows"][0]["time_spent_seconds"], 18)
+
+        # 5. Admin turns exam over to Attempted/Practice -> CS student can now practice unlimited times
+        status, _ = self.api("PUT", f"/api/admin/exams/{eid}", {"status": "attempted"}, token=adm_token)
+        self.assertEqual(status, 200)
+        status, p2 = self.api("POST", f"/api/practice/{eid}/start", {}, token=cs_token)
+        self.assertEqual(status, 200)
+        status, _ = self.api("POST", f"/api/practice/{eid}/evaluate", {"answers": {str(q1_id): "A"}}, token=cs_token)
+        self.assertEqual(status, 200)
+        # CS student's stored DB attempt count remains 1 (practice was not saved)
+        status, cs_hist = self.api("GET", "/api/student/attempts", token=cs_token)
+        self.assertEqual(sum(1 for a in cs_hist["attempts"] if a["exam_id"] == eid), 1)
+
+        # 6. Admin deletes exam -> completely wiped from DB and student stats!
+        status, _ = self.api("DELETE", f"/api/admin/exams/{eid}", token=adm_token)
+        self.assertEqual(status, 200)
+        status, cs_hist_after = self.api("GET", "/api/student/attempts", token=cs_token)
+        self.assertEqual(sum(1 for a in cs_hist_after["attempts"] if a["exam_id"] == eid), 0)
+
+    def test_09_subjects_bilingual_bulk_and_response_bars(self):
+        status, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(status, 200)
+        adm_token = adm["token"]
+
+        # 1. Subject CRUD
+        status, sub_list = self.api("GET", "/api/admin/subjects", token=adm_token)
+        self.assertEqual(status, 200)
+        status, added = self.api("POST", "/api/admin/subjects", {"name": "Data Science"}, token=adm_token)
+        self.assertEqual(status, 200)
+        ds_sub = next(s for s in added["subjects"] if s["name"] == "Data Science")
+
+        # Duplicate rejected, "General" rejected
+        status, _ = self.api("POST", "/api/admin/subjects", {"name": "data science"}, token=adm_token)
+        self.assertEqual(status, 409)
+        status, _ = self.api("POST", "/api/admin/subjects", {"name": "General"}, token=adm_token)
+        self.assertEqual(status, 400)
+
+        # Multi-subject allowed student
+        status, ds_stu = self.api("POST", "/api/admin/students", {
+            "student_id": "DS-STU-01",
+            "registration_key": "KEY-DS01",
+            "category_tag": "Computer Science, Data Science",
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+        status, ds_reg = self.api("POST", "/api/auth/student-signup", {
+            "student_id": "DS-STU-01",
+            "registration_key": "KEY-DS01",
+            "full_name": "Bilingual Student",
+            "password": "PassWord1",
+        })
+        self.assertEqual(status, 200)
+        stu_token = ds_reg["token"]
+
+        # 2. Import bilingual exam via TXT (1 bilingual Q + 1 monolingual Q)
+        txt_bilingual = """[EXAM]
+TITLE: Bilingual Science Check
+SUBJECT: Data Science
+CATEGORY: Data Science
+SCOPE: Unit
+LEVEL: Basic
+TIMING_MODE: overall
+TOTAL_TIME: 600
+STATUS: live
+
+[SECTION]
+TITLE: Mixed Language MCQ
+TYPE: single_choice
+MARKS: 4
+NEGATIVE: 1
+
+[QUESTION]
+PROMPT: What is CPU?
+ALT_LANG: Hindi
+PROMPT_ALT: सीपीयू क्या है?
+A) Central Processing Unit
+B) Power Unit
+A_ALT) सेंट्रल प्रोसेसिंग यूनिट
+B_ALT) पावर यूनिट
+ANSWER: A
+
+[QUESTION]
+PROMPT: What is RAM?
+A) Volatile Memory
+B) Disk Drive
+ANSWER: A
+"""
+        status, imp = self.api("POST", "/api/admin/import/commit", {"format": "txt", "content": txt_bilingual}, token=adm_token)
+        self.assertEqual(status, 201)
+        eid = imp["created_exam_id"]
+        sid = imp["exam"]["sections"][0]["id"]
+
+        # Append bilingual CSV question + JSON bilingual question into same section
+        csv_bi = (
+            "prompt,prompt_alt,secondary_language,option_a,option_b,option_a_alt,option_b_alt,correct_answer\n"
+            "\"Full form of OS?\",\"OS का पूरा नाम?\",Hindi,Operating System,Open Source,ऑपरेटिंग सिस्टम,ओपन सोर्स,A"
+        )
+        status, _ = self.api("POST", "/api/admin/import/commit", {
+            "format": "csv",
+            "content": csv_bi,
+            "target_section_id": sid,
+        }, token=adm_token)
+        self.assertEqual(status, 201)
+
+        # Student allowed via Data Science starts live exam
+        status, live_sess = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=stu_token)
+        self.assertEqual(status, 200)
+        qs = live_sess["exam"]["sections"][0]["questions"]
+        self.assertEqual(len(qs), 3)
+        q_bi = next(q for q in qs if "CPU" in q["prompt"])
+        q_mono = next(q for q in qs if "RAM" in q["prompt"])
+        self.assertTrue(q_bi["has_alt_language"])
+        self.assertEqual(q_bi["secondary_language"], "Hindi")
+        self.assertEqual(q_bi["prompt_alt"], "सीपीयू क्या है?")
+        self.assertTrue(any(o.get("text_alt") == "सेंट्रल प्रोसेसिंग यूनिट" for o in q_bi["options"]))
+        self.assertFalse(q_mono["has_alt_language"])
+
+        # Submit answer and check question_analysis response bars + delete subject
+        status, _ = self.api("POST", f"/api/attempts/{live_sess['attempt_id']}/submit", {
+            "answers": {str(q_bi["id"]): "B", str(q_mono["id"]): "A"},
+        }, token=stu_token)
+        self.assertEqual(status, 200)
+
+        status, ana = self.api("GET", f"/api/admin/analytics/exams/{eid}", token=adm_token)
+        self.assertEqual(status, 200)
+        cpu_ana = next(q for q in ana["question_analysis"] if q["question_id"] == q_bi["id"])
+        opt_b = next(o for o in cpu_ana["option_breakdown"] if o["option_id"] == "B")
+        self.assertEqual(opt_b["pct"], 100.0)
+        self.assertFalse(opt_b["is_correct"])
+
+        status, after_del = self.api("DELETE", f"/api/admin/subjects/{ds_sub['id']}", token=adm_token)
+        self.assertEqual(status, 200)
+        self.assertFalse(any(s["id"] == ds_sub["id"] for s in after_del["subjects"]))
+
+    def test_10_security_hardening_and_bilingual_samples(self):
+        # 1. Security headers + no wildcard CORS
+        status, _, hdrs = invoke_handler("OPTIONS", "/api/health")
+        self.assertEqual(status, 204)
+        self.assertNotIn("Access-Control-Allow-Origin: *", hdrs)
+        self.assertIn("Content-Security-Policy:", hdrs)
+        self.assertIn("Cross-Origin-Opener-Policy:", hdrs)
+
+        # 2. Path traversal & hidden file access blocked
+        for bad_path in ("/../.env", "/.env", "/samples/../../.env", "/ADMIN_CREDENTIALS.txt"):
+            s_code, _, _ = invoke_handler("GET", bad_path)
+            if bad_path in ("/../.env", "/.env", "/samples/../../.env"):
+                self.assertEqual(s_code, 404)
+        # Ensure ADMIN_CREDENTIALS.txt never leaks raw key
+        s_code, raw_body, _ = invoke_handler("GET", "/ADMIN_CREDENTIALS.txt")
+        self.assertNotIn("TEST-ADMIN-KEY", str(raw_body))
+
+        # 3. Payload > 2 MB rejected with 413 Payload Too Large
+        big_req = (
+            "POST /api/auth/admin-login HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8080\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {server.MAX_JSON_BODY_BYTES + 10}\r\n\r\n"
+        ).encode("utf-8")
+        sock = _MockSocket(big_req)
+        server.ExamRequestHandler(sock, ("127.0.0.1", 0), None)
+        status_line = sock._wfile.getvalue().decode("utf-8", errors="replace").splitlines()[0]
+        self.assertIn("413", status_line)
+
+        # 4. Auth rate limiter blocks brute force (isolated test IP 198.51.100.77)
+        brute_ip = "198.51.100.77"
+        server._AUTH_LIMITER.reset(brute_ip)
+        bad_payload = b'{"email":"no@no.com","password":"wrongpwd"}'
+        bad_req_bytes = (
+            f"POST /api/auth/admin-login HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Type: application/json\r\nContent-Length: {len(bad_payload)}\r\n\r\n"
+        ).encode("utf-8") + bad_payload
+        for _ in range(15):
+            s2 = _MockSocket(bad_req_bytes)
+            server.ExamRequestHandler(s2, (brute_ip, 0), None)
+        s_blocked = _MockSocket(bad_req_bytes)
+        server.ExamRequestHandler(s_blocked, (brute_ip, 0), None)
+        resp_blocked = s_blocked._wfile.getvalue().decode("utf-8", errors="replace")
+        self.assertIn("429", resp_blocked.splitlines()[0])
+        server._AUTH_LIMITER.reset(brute_ip)
+
+        # 5. Bilingual samples in sample_formats/ & 3 seeded bilingual exams in public API
+        status, pub = self.api("GET", "/api/public/exams")
+        self.assertEqual(status, 200)
+        bilingual_exams = [e for e in pub["exams"] if e.get("has_bilingual")]
+        self.assertGreaterEqual(len(bilingual_exams), 3)
+
+        for fname, parser_fn in [
+            ("sample_exam.json", parsers.parse_json_payload),
+            ("sample_questions.csv", parsers.parse_csv_payload),
+            ("sample_exam.txt", parsers.parse_txt_payload),
+        ]:
+            with open(os.path.join(ROOT_DIR, "sample_formats", fname), "r", encoding="utf-8") as f:
+                parsed = parser_fn(f.read())
+            has_bi_q = any(q.get("prompt_alt") for s in parsed["sections"] for q in s["questions"])
+            self.assertTrue(has_bi_q, f"{fname} should contain bilingual sample questions")
+
+
+if __name__ == "__main__":
+    unittest.main()

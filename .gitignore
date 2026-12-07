@@ -1,0 +1,15 @@
+# Secrets & local credentials
+.env
+ADMIN_CREDENTIALS.txt
+
+# SQLite database files
+*.db
+*.db-wal
+*.db-shm
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/

@@ -1,0 +1,1759 @@
+/* Student & Gmail User Portal, Exam Runner, and Result Analytics */
+
+let ExamSession = null;
+let RunnerTimerHandle = null;
+let FreezePollHandle = null;
+let FreezeClockHandle = null;
+let ProctorState = {
+  awayStartMs: null,
+  awayReason: "",
+  awayCheckTimer: null,
+  leaveDebounceTimer: null,
+  active: false,
+  enteringFullscreen: false,
+  fullscreenEnforced: false,
+};
+
+function isFullscreenActive() {
+  return Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+}
+
+async function tryRequestFullscreen() {
+  const el = document.documentElement;
+  const fn = el.requestFullscreen || el.webkitRequestFullscreen;
+  const fsSupported = Boolean(fn) && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? true);
+  if (!fsSupported) return false;
+  if (isFullscreenActive()) return true;
+  try {
+    ProctorState.enteringFullscreen = true;
+    await Promise.race([
+      Promise.resolve(fn.call(el)),
+      new Promise((res) => setTimeout(res, 600)),
+    ]);
+    return isFullscreenActive();
+  } catch {
+    return false;
+  } finally {
+    setTimeout(() => {
+      ProctorState.enteringFullscreen = false;
+    }, 150);
+  }
+}
+
+async function exitFullscreenSafely() {
+  try {
+    if (document.fullscreenElement && document.exitFullscreen) {
+      await document.exitFullscreen();
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+function ensureFullscreenBeforeExam() {
+  return new Promise(async (resolve) => {
+    const ok = await tryRequestFullscreen();
+    if (ok) {
+      ProctorState.fullscreenEnforced = true;
+      resolve(true);
+      return;
+    }
+    const overlay = document.getElementById("fullscreen-gate-overlay");
+    const titleEl = document.getElementById("fs-gate-title");
+    const msgEl = document.getElementById("fs-gate-msg");
+    const cntEl = document.getElementById("fs-gate-countdown");
+    const btn = document.getElementById("fs-gate-btn");
+
+    const fsAllowed = Boolean(document.documentElement.requestFullscreen || document.documentElement.webkitRequestFullscreen)
+      && (document.fullscreenEnabled ?? document.webkitFullscreenEnabled ?? true);
+
+    let fallbackReady = !fsAllowed;
+    titleEl.textContent = "Fullscreen Mode Required";
+    msgEl.textContent = fsAllowed
+      ? "This examination must run in full-screen window mode. Minimizing or exiting full screen is monitored by proctoring."
+      : "Fullscreen API is restricted by this embedded browser view. Click below to launch in full-window proctored mode.";
+    cntEl.textContent = "";
+    btn.textContent = fsAllowed ? "Enter Fullscreen & Start Exam" : "Continue in Full-Window Mode";
+    overlay.classList.remove("hidden");
+
+    const onClick = async () => {
+      if (fallbackReady) {
+        const entered = await tryRequestFullscreen();
+        ProctorState.fullscreenEnforced = Boolean(entered);
+        overlay.classList.add("hidden");
+        btn.removeEventListener("click", onClick);
+        resolve(true);
+        return;
+      }
+      const entered = await tryRequestFullscreen();
+      if (entered) {
+        ProctorState.fullscreenEnforced = true;
+        overlay.classList.add("hidden");
+        btn.removeEventListener("click", onClick);
+        resolve(true);
+        return;
+      }
+      fallbackReady = true;
+      msgEl.textContent = "Browser or embedded view blocked native fullscreen API. Tab-switching and window-blur proctoring remain active. Click below to launch in full-window mode.";
+      btn.textContent = "Continue in Full-Window Mode";
+    };
+    btn.addEventListener("click", onClick);
+  });
+}
+
+function stopRunnerTimer() {
+  if (RunnerTimerHandle) {
+    clearInterval(RunnerTimerHandle);
+    RunnerTimerHandle = null;
+  }
+  stopProctoringListeners();
+  stopFreezeMonitor();
+}
+
+function stopFreezeMonitor() {
+  if (FreezePollHandle) {
+    clearInterval(FreezePollHandle);
+    FreezePollHandle = null;
+  }
+  if (FreezeClockHandle) {
+    clearInterval(FreezeClockHandle);
+    FreezeClockHandle = null;
+  }
+  document.getElementById("proctor-freeze-overlay")?.classList.add("hidden");
+}
+
+function stopProctoringListeners() {
+  ProctorState.active = false;
+  ProctorState.awayStartMs = null;
+  ProctorState.awayReason = "";
+  if (ProctorState.awayCheckTimer) {
+    clearInterval(ProctorState.awayCheckTimer);
+    ProctorState.awayCheckTimer = null;
+  }
+  if (ProctorState.leaveDebounceTimer) {
+    clearTimeout(ProctorState.leaveDebounceTimer);
+    ProctorState.leaveDebounceTimer = null;
+  }
+  document.getElementById("fullscreen-gate-overlay")?.classList.add("hidden");
+  document.removeEventListener("visibilitychange", onProctorVisibilityChange);
+  document.removeEventListener("fullscreenchange", onProctorFullscreenChange);
+  window.removeEventListener("blur", onProctorWindowBlur);
+  window.removeEventListener("focus", onProctorWindowFocus);
+  window.removeEventListener("beforeunload", onExamBeforeUnload);
+}
+
+function startProctoringListeners() {
+  stopProctoringListeners();
+  ProctorState.active = true;
+  document.addEventListener("visibilitychange", onProctorVisibilityChange);
+  document.addEventListener("fullscreenchange", onProctorFullscreenChange);
+  window.addEventListener("blur", onProctorWindowBlur);
+  window.addEventListener("focus", onProctorWindowFocus);
+  window.addEventListener("beforeunload", onExamBeforeUnload);
+}
+
+function onExamBeforeUnload(e) {
+  if (ExamSession && !ExamSession.submitting) {
+    e.preventDefault();
+    e.returnValue = "";
+  }
+}
+
+function onProctorFullscreenChange() {
+  if (!ProctorState.active || !ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  if (ProctorState.enteringFullscreen || !ProctorState.fullscreenEnforced) return;
+  if (!isFullscreenActive()) {
+    handleProctorLeave("Exited fullscreen mode / Window minimized — Unfair means");
+  } else if (ProctorState.awayStartMs !== null && !document.hidden && document.hasFocus()) {
+    handleProctorReturn();
+  }
+}
+
+function onProctorVisibilityChange() {
+  if (!ProctorState.active || !ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  if (document.hidden) {
+    scheduleProctorLeaveCheck("Tab switching / Window minimized — Unfair means");
+  } else if (!ProctorState.fullscreenEnforced || isFullscreenActive()) {
+    handleProctorReturn();
+  }
+}
+
+function onProctorWindowBlur() {
+  if (!ProctorState.active || !ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  scheduleProctorLeaveCheck("Application / Tab switch detected — Unfair means");
+}
+
+function onProctorWindowFocus() {
+  if (!ProctorState.active || !ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  if (!document.hidden && (!ProctorState.fullscreenEnforced || isFullscreenActive())) {
+    handleProctorReturn();
+  }
+}
+
+function scheduleProctorLeaveCheck(reasonText) {
+  if (ProctorState.awayStartMs !== null || ProctorState.leaveDebounceTimer) return;
+  ProctorState.leaveDebounceTimer = setTimeout(() => {
+    ProctorState.leaveDebounceTimer = null;
+    if (!ProctorState.active || !ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+    if (document.hidden || !document.hasFocus() || (ProctorState.fullscreenEnforced && !isFullscreenActive())) {
+      handleProctorLeave(reasonText);
+    }
+  }, 60);
+}
+
+async function handleProctorLeave(reasonText = "Tab switching / Unfair means detected") {
+  if (!ExamSession || ExamSession.submitting || ExamSession.frozen || ProctorState.awayStartMs !== null) return;
+  ProctorState.awayStartMs = Date.now();
+  ProctorState.awayReason = reasonText;
+  ExamSession.proctorWarnings = (ExamSession.proctorWarnings || 0) + 1;
+  saveRunnerProgressSilent();
+
+  if (ExamSession.proctorWarnings >= 2) {
+    await triggerProctorFreeze(`Repeated violation: ${reasonText}`);
+    return;
+  }
+
+  // If user exited fullscreen while still viewing page, show urgent 15s re-enter fullscreen overlay
+  const fsOverlay = document.getElementById("fullscreen-gate-overlay");
+  const fsBtn = document.getElementById("fs-gate-btn");
+  if (!isFullscreenActive() && document.documentElement.requestFullscreen) {
+    document.getElementById("fs-gate-title").textContent = "Warning (1/1): Return to Fullscreen!";
+    document.getElementById("fs-gate-msg").textContent = "Exiting fullscreen or minimizing is prohibited. Re-enter fullscreen within 15 seconds or your test will freeze for Administrator review.";
+    document.getElementById("fs-gate-countdown").textContent = "15.0s remaining";
+    fsBtn.textContent = "Re-enter Fullscreen Now";
+    fsOverlay.classList.remove("hidden");
+    fsBtn.onclick = async () => {
+      const ok = await tryRequestFullscreen();
+      if (ok) {
+        fsOverlay.classList.add("hidden");
+        handleProctorReturn();
+      }
+    };
+  }
+
+  // Monitor 15-second grace window on first violation
+  ProctorState.awayCheckTimer = setInterval(async () => {
+    if (!ExamSession || ExamSession.submitting || ExamSession.frozen || ProctorState.awayStartMs === null) {
+      clearInterval(ProctorState.awayCheckTimer);
+      ProctorState.awayCheckTimer = null;
+      return;
+    }
+    const elapsedSec = (Date.now() - ProctorState.awayStartMs) / 1000;
+    const rem = Math.max(0, 15 - elapsedSec);
+    const cntEl = document.getElementById("fs-gate-countdown");
+    if (cntEl && !fsOverlay.classList.contains("hidden")) {
+      cntEl.textContent = `${rem.toFixed(1)}s remaining`;
+    }
+    if (elapsedSec > 15) {
+      clearInterval(ProctorState.awayCheckTimer);
+      ProctorState.awayCheckTimer = null;
+      ProctorState.awayStartMs = null;
+      fsOverlay.classList.add("hidden");
+      await triggerProctorFreeze(`${ProctorState.awayReason} (exceeded 15s limit)`);
+    }
+  }, 200);
+}
+
+async function handleProctorReturn() {
+  if (ProctorState.leaveDebounceTimer) {
+    clearTimeout(ProctorState.leaveDebounceTimer);
+    ProctorState.leaveDebounceTimer = null;
+  }
+  if (ProctorState.awayStartMs === null) return;
+  if (ProctorState.awayCheckTimer) {
+    clearInterval(ProctorState.awayCheckTimer);
+    ProctorState.awayCheckTimer = null;
+  }
+  document.getElementById("fullscreen-gate-overlay")?.classList.add("hidden");
+  const awaySec = (Date.now() - ProctorState.awayStartMs) / 1000;
+  const lastReason = ProctorState.awayReason;
+  ProctorState.awayStartMs = null;
+
+  if (!ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  if (awaySec > 15) {
+    await triggerProctorFreeze(`${lastReason} (away for ${awaySec.toFixed(1)}s > 15s)`);
+    return;
+  }
+
+  const badge = document.getElementById("runner-proctor-badge");
+  if (badge) {
+    badge.textContent = "Proctor Warning: 1/1 (Final)";
+    badge.className = "badge badge-rose";
+  }
+  await showAlertDialog({
+    title: "Proctoring Warning (1 of 1)",
+    message: `Detected: ${lastReason} (${awaySec.toFixed(1)}s). Any subsequent tab switch, app switch, or fullscreen exit will freeze your exam for Administrator review.`,
+    buttonText: "Re-enter Fullscreen & Continue",
+    danger: true,
+  });
+  await tryRequestFullscreen();
+}
+
+async function triggerProctorFreeze(reason) {
+  if (!ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  ExamSession.frozen = true;
+  if (RunnerTimerHandle) {
+    clearInterval(RunnerTimerHandle);
+    RunnerTimerHandle = null;
+  }
+  stopProctoringListeners();
+
+  try {
+    const st = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/freeze`, {
+      reason,
+      answers: ExamSession.answers,
+      review_flags: ExamSession.reviewFlags,
+      question_times: ExamSession.questionTimes,
+      section_times: ExamSession.sectionTimes,
+      total_time_spent_seconds: ExamSession.totalElapsed,
+      proctor_warnings: ExamSession.proctorWarnings || 1,
+    });
+    showFrozenLockScreen(st);
+  } catch (err) {
+    showToast(err.message, "error");
+    showFrozenLockScreen({
+      attempt_id: ExamSession.attemptId,
+      is_frozen: true,
+      freeze_reason: reason,
+      remaining_seconds: null,
+      status: "in_progress",
+    });
+  }
+}
+
+function showFrozenLockScreen(st) {
+  stopFreezeMonitor();
+  const overlay = document.getElementById("proctor-freeze-overlay");
+  const reasonTitle = document.getElementById("freeze-reason-title");
+  const reasonDetail = document.getElementById("freeze-reason-detail");
+  const clockEl = document.getElementById("freeze-remaining-clock");
+  const noteEl = document.getElementById("freeze-status-note");
+  const resumedActions = document.getElementById("freeze-resumed-actions");
+  const resumeBtn = document.getElementById("freeze-resume-btn");
+
+  reasonTitle.textContent = "Unfair Means Detected — Exam Frozen";
+  reasonDetail.textContent = st.freeze_reason || "Tab switching or fullscreen exit detected.";
+  noteEl.classList.remove("hidden");
+  resumedActions.classList.add("hidden");
+  overlay.classList.remove("hidden");
+
+  let remLocal = st.remaining_seconds;
+  const updateFreezeClock = () => {
+    if (remLocal === null || remLocal === undefined) {
+      clockEl.textContent = "Untimed (Awaiting Admin)";
+    } else {
+      clockEl.textContent = formatDuration(remLocal);
+    }
+  };
+  updateFreezeClock();
+
+  FreezeClockHandle = setInterval(() => {
+    if (remLocal !== null && remLocal !== undefined && remLocal > 0) {
+      remLocal -= 1;
+      updateFreezeClock();
+    }
+  }, 1000);
+
+  FreezePollHandle = setInterval(async () => {
+    if (!ExamSession) {
+      stopFreezeMonitor();
+      return;
+    }
+    try {
+      const live = await apiRequest("GET", `/api/attempts/${ExamSession.attemptId}/status`);
+      if (live.remaining_seconds !== null && live.remaining_seconds !== undefined) {
+        remLocal = live.remaining_seconds;
+        updateFreezeClock();
+      }
+      if (live.status === "submitted") {
+        const finishedAttemptId = ExamSession.attemptId;
+        ExamSession = null;
+        stopRunnerTimer();
+        await exitFullscreenSafely();
+        showToast(live.auto_submitted_reason || "Exam submitted.", "info");
+        await viewAttemptResult(finishedAttemptId);
+        return;
+      }
+      if (!live.is_frozen) {
+        clearInterval(FreezePollHandle);
+        FreezePollHandle = null;
+        clearInterval(FreezeClockHandle);
+        FreezeClockHandle = null;
+
+        noteEl.classList.add("hidden");
+        resumedActions.classList.remove("hidden");
+        reasonTitle.textContent = "Administrator Approved Resume";
+        reasonDetail.textContent = "Your remaining time and saved answers have been restored. Click below to continue in Fullscreen.";
+
+        resumeBtn.onclick = async () => {
+          await ensureFullscreenBeforeExam();
+          if (!ExamSession) return;
+          ExamSession.frozen = false;
+          ExamSession.proctorWarnings = 0;
+          ExamSession.totalElapsed = live.total_time_spent_seconds;
+          ExamSession.sectionTimes = live.section_time_spent || ExamSession.sectionTimes;
+          overlay.classList.add("hidden");
+          renderExamRunner();
+          startRunnerTicker();
+          startProctoringListeners();
+          showToast("Exam resumed with exact remaining time & answers!", "success");
+        };
+      }
+    } catch {
+      // Transient network poll error; retry next tick
+    }
+  }, 2000);
+}
+
+window.StudentActiveTab = "live";
+
+function switchStudentTab(tabName) {
+  window.StudentActiveTab = tabName;
+  document.querySelectorAll("[data-stu-tab]").forEach((b) => {
+    b.classList.toggle("active", b.dataset.stuTab === tabName);
+  });
+  document.getElementById("stu-tab-catalog")?.classList.toggle("hidden", tabName === "results");
+  document.getElementById("stu-tab-history")?.classList.toggle("hidden", tabName !== "results");
+  if (tabName === "results") {
+    fetchAndRenderStudentHistory();
+  } else {
+    fetchAndRenderStudentCatalog(tabName);
+  }
+}
+
+async function loadStudentDashboard() {
+  const user = window.AppState.user;
+  if (!user) return;
+  document.getElementById("student-welcome-title").textContent = `Welcome, ${user.username}`;
+  const catParts = [
+    user.role === "student" ? `Student ID: ${user.student_id}` : `Gmail: ${user.email}`,
+    `Category: ${user.category_tag || "General"}`,
+    user.class_name ? `Class: ${user.class_name}` : null,
+    user.section_name ? `Section: ${user.section_name}` : null,
+    user.campus_type ? `Mode: ${user.campus_type}` : null,
+  ].filter(Boolean);
+  document.getElementById("student-profile-meta").textContent = catParts.join("  •  ");
+
+  switchStudentTab(window.StudentActiveTab || "live");
+}
+
+async function fetchAndRenderStudentCatalog(tabOverride = null) {
+  const activeTab = tabOverride || window.StudentActiveTab || "live";
+  if (activeTab === "results") return;
+
+  const search = (document.getElementById("stu-search")?.value || "").trim();
+  const subject = document.getElementById("stu-filter-subject")?.value || "";
+  const scope = document.getElementById("stu-filter-scope")?.value || "";
+  const level = document.getElementById("stu-filter-level")?.value || "";
+
+  const params = new URLSearchParams();
+  params.set("mode", activeTab);
+  if (search) params.set("search", search);
+  if (subject) params.set("subject", subject);
+  if (scope) params.set("scope", scope);
+  if (level) params.set("level", level);
+
+  const data = await apiRequest("GET", `/api/public/exams?${params.toString()}`);
+
+  const subSel = document.getElementById("stu-filter-subject");
+  if (subSel && subSel.options.length <= 1) {
+    data.subjects.forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = s;
+      subSel.appendChild(opt);
+    });
+  }
+
+  const banner = document.getElementById("stu-catalog-banner");
+  if (banner) {
+    banner.classList.remove("hidden");
+    if (activeTab === "live") {
+      banner.innerHTML = `<strong>My Live Tests:</strong> Active proctored exams available for your category (<strong>${escapeHtml(window.AppState.user?.category_tag || "General")}</strong>). Attempted live tests remain here until Admin moves them to Practice.`;
+    } else {
+      banner.innerHTML = `<strong>Practice &amp; Attempted Tests:</strong> Attempt unlimited times with <strong>no proctoring</strong>. Practice scores are <strong>not stored</strong> in the database and <strong>no rank</strong> is generated.`;
+    }
+  }
+
+  const container = document.getElementById("stu-exam-list");
+  if (!data.exams.length) {
+    container.innerHTML = `<div class="glass-card muted">${
+      activeTab === "live"
+        ? "No live tests currently available for your category. Check the Practice & Attempted tab for old/other-category tests."
+        : "No practice or turned-over tests available yet."
+    }</div>`;
+    return;
+  }
+
+  container.innerHTML = data.exams
+    .map((ex) => renderExamCardHtml(ex, true))
+    .join("");
+}
+
+async function fetchAndRenderStudentHistory() {
+  const container = document.getElementById("stu-history-list");
+  const data = await apiRequest("GET", "/api/student/attempts");
+  const allAttempts = data.attempts || [];
+  const inProgress = allAttempts.filter((a) => a.status === "in_progress");
+  const submitted = allAttempts.filter((a) => a.status === "submitted");
+
+  if (!allAttempts.length) {
+    container.innerHTML = `<div class="muted">You haven't taken any live assessments yet. Open <strong>My Live Tests</strong> to begin!</div>`;
+    return;
+  }
+
+  const activeBannerHtml = inProgress.length
+    ? `<div class="demo-hint mb-12" style="margin-top:0; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <div><strong>Active Live Exam in Progress:</strong> ${escapeHtml(inProgress[0].exam_title)}</div>
+        <button class="btn btn-primary btn-sm" onclick="startExamAttempt(${inProgress[0].exam_id}, false)">Resume Active Test</button>
+      </div>`
+    : "";
+
+  container.innerHTML = `
+    ${activeBannerHtml}
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+      <div>
+        <h3 style="margin:0">My Live Exam Results &amp; Rankings</h3>
+        <p class="muted" style="margin:4px 0 0; font-size:0.84rem">Click any test row to open full question-by-question analysis, marked responses, and solutions.</p>
+      </div>
+    </div>
+    ${
+      submitted.length
+        ? `<div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Live Test Name</th>
+                  <th>Subject / Category</th>
+                  <th>Marks</th>
+                  <th>Percentage</th>
+                  <th>Rank</th>
+                  <th>Time Spent</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${submitted
+                  .map(
+                    (a) => `
+                  <tr class="clickable-row" style="cursor:pointer" onclick="viewAttemptResult(${a.id})" title="Click to open detailed analysis">
+                    <td><strong>${escapeHtml(a.exam_title)}</strong></td>
+                    <td>
+                      <span class="badge badge-indigo">${escapeHtml(a.subject)}</span>
+                      <span class="badge badge-cyan">${escapeHtml(a.exam_target_category || "General")}</span>
+                    </td>
+                    <td class="mono"><strong>${a.total_score}</strong> / ${a.max_score}</td>
+                    <td class="mono">${a.percentage}%</td>
+                    <td class="mono"><strong>${a.rank ? `#${a.rank} / ${a.total_candidates}` : "--"}</strong></td>
+                    <td class="mono">${formatReadableTime(a.total_time_spent_seconds)}</td>
+                    <td>
+                      <button class="btn btn-outline btn-sm" type="button" onclick="event.stopPropagation(); viewAttemptResult(${a.id})">Detailed Analysis</button>
+                    </td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>`
+        : `<div class="muted">No submitted live exam results yet.</div>`
+    }
+  `;
+}
+
+function renderExamCardHtml(ex, isAuthenticatedPortal = false) {
+  const isLoggedInNonAdmin = Boolean(window.AppState.user && window.AppState.user.role !== "admin");
+  const isPractice = ex.status === "over" || (isLoggedInNonAdmin && ex.effective_student_bucket === "practice");
+  const statusBadge =
+    ex.status === "over"
+      ? `<span class="badge badge-slate">ATTEMPTED • PRACTICE</span>`
+      : isLoggedInNonAdmin && ex.effective_student_bucket === "practice"
+      ? `<span class="badge badge-indigo">PRACTICE (OTHER CAT.)</span>`
+      : `<span class="badge badge-emerald">LIVE • PROCTORED</span>`;
+
+  const secChips = (ex.sections || [])
+    .map(
+      (s) =>
+        `<span class="sec-chip">${escapeHtml(s.title)} (${qTypeLabel(s.question_type)}${
+          s.negative_marks > 0 ? `, -${s.negative_marks}` : ", No Neg"
+        })</span>`
+    )
+    .join("");
+
+  const attStat = ex.attempt_status;
+  const attLimitTxt = isPractice
+    ? "Practice: Unlimited"
+    : attStat
+    ? `Attempts: ${attStat.used_attempts}/${attStat.max_attempts === 0 ? "∞" : attStat.max_attempts}`
+    : `${ex.attempt_count} attempts`;
+  const userScoreNote = ex.user_best_attempt
+    ? `<span class="badge badge-cyan">Live Best: ${ex.user_best_attempt.total_score}/${ex.user_best_attempt.max_score}</span> <span class="muted" style="font-size:0.78rem">${attLimitTxt}</span>`
+    : `<span class="muted" style="font-size:0.8rem">${attLimitTxt}</span>`;
+
+  let actionBtn = "";
+  if (!window.AppState.user) {
+    actionBtn = `<button class="btn btn-outline btn-sm" onclick="openAuthModal('login', 'gmail')">Sign In to Take</button>`;
+  } else if (window.AppState.user.role === "admin") {
+    actionBtn = `<button class="btn btn-outline btn-sm" onclick="openAdminExamFromHome(${ex.id})">Edit Exam &amp; Questions</button>`;
+  } else if (isPractice) {
+    actionBtn = `
+      <div style="display:flex; gap:6px; flex-wrap:wrap;">
+        ${ex.user_best_attempt ? `<button class="btn btn-ghost btn-sm" onclick="viewAttemptResult(${ex.user_best_attempt.id})">Live Result</button>` : ""}
+        <button class="btn btn-outline btn-sm" onclick="startPracticeAttempt(${ex.id})">Practice Now &rarr;</button>
+      </div>
+    `;
+  } else if (ex.status === "live") {
+    if (attStat && !attStat.can_start_new && !attStat.has_in_progress) {
+      actionBtn = `<button class="btn btn-ghost btn-sm" onclick="openExamBriefing(${ex.id})">Attempted • View Result</button>`;
+    } else {
+      actionBtn = `<button class="btn btn-primary btn-sm" onclick="openExamBriefing(${ex.id})">Select &amp; Proceed</button>`;
+    }
+  } else {
+    actionBtn = `<button class="btn btn-outline btn-sm" onclick="startPracticeAttempt(${ex.id})">Practice Now &rarr;</button>`;
+  }
+
+  return `
+    <div class="glass-card exam-card">
+      <div>
+        <div class="exam-card-top">
+          <div class="exam-badges">
+            ${statusBadge}
+            <span class="badge badge-cyan">${escapeHtml(ex.subject)}</span>
+            <span class="badge badge-indigo">${escapeHtml(ex.target_category || "General")}</span>
+            <span class="badge badge-amber">${escapeHtml(ex.scope)} • ${escapeHtml(ex.level)}</span>
+            ${ex.has_bilingual ? `<span class="badge badge-emerald">Bilingual (EN/HI)</span>` : ""}
+          </div>
+        </div>
+        <h3>${escapeHtml(ex.title)}</h3>
+        <p class="exam-desc">${escapeHtml(ex.description || "Objective evaluation test.")}</p>
+      </div>
+
+      <div>
+        <div class="exam-meta-grid mb-12">
+          <div class="exam-meta-item">
+            <strong>${ex.section_count}</strong>
+            <span>Sections</span>
+          </div>
+          <div class="exam-meta-item">
+            <strong>${ex.total_questions} Qs / ${ex.total_marks} M</strong>
+            <span>Marks</span>
+          </div>
+          <div class="exam-meta-item">
+            <strong>${timingModeLabel(ex.timing_mode, ex.total_time_seconds)}</strong>
+            <span>Timing</span>
+          </div>
+        </div>
+        <div class="exam-sec-chips">${secChips}</div>
+      </div>
+
+      <div class="exam-card-footer">
+        ${userScoreNote}
+        ${actionBtn}
+      </div>
+    </div>
+  `;
+}
+
+async function openExamBriefing(examId) {
+  if (!window.AppState.user) {
+    openAuthModal("login", "gmail");
+    return;
+  }
+  try {
+    const data = await apiRequest("GET", `/api/exams/${examId}`);
+    const ex = data.exam;
+    const inProg = (ex.my_attempts || []).find((a) => a.status === "in_progress");
+    const lastSub = (ex.my_attempts || []).find((a) => a.status === "submitted");
+    const attStat = ex.attempt_status || { max_attempts: ex.max_attempts ?? 1, used_attempts: 0, can_start_new: true };
+    const limitDisplay = attStat.max_attempts === 0 ? "Unlimited" : `${attStat.used_attempts} / ${attStat.max_attempts}`;
+
+    const sectionsRows = ex.sections
+      .map(
+        (s, idx) => `
+      <tr>
+        <td><strong>${idx + 1}. ${escapeHtml(s.title)}</strong></td>
+        <td><span class="badge badge-cyan">${qTypeLabel(s.question_type)}</span></td>
+        <td class="mono">${s.question_count}</td>
+        <td class="mono">+${s.marks_per_question}</td>
+        <td class="mono">${s.negative_marks > 0 ? `-${s.negative_marks}` : "0 (None)"}</td>
+        <td class="mono">${
+          ex.timing_mode === "per_section"
+            ? formatReadableTime(s.time_limit_seconds)
+            : ex.timing_mode === "unrestricted"
+            ? "Unrestricted"
+            : "Shared Overall"
+        }</td>
+        <td class="mono">${s.section_max_marks}</td>
+      </tr>
+    `
+      )
+      .join("");
+
+    const html = `
+      <div class="mb-20">
+        <button class="btn btn-ghost btn-sm" onclick="navigateTo(window.AppState.user.role === 'admin' ? 'admin' : 'student-dashboard')">
+          &larr; Back to Quizzes
+        </button>
+      </div>
+      <div class="glass-card mb-20">
+        <div class="exam-badges mb-12">
+          <span class="badge ${ex.status === "live" ? "badge-emerald" : "badge-slate"}">${ex.status.toUpperCase()}</span>
+          <span class="badge badge-cyan">${escapeHtml(ex.subject)}</span>
+          <span class="badge badge-indigo">${escapeHtml(ex.scope)}</span>
+          <span class="badge badge-amber">${escapeHtml(ex.level)}</span>
+        </div>
+        <h2 style="margin:0 0 8px">${escapeHtml(ex.title)}</h2>
+        <p class="muted">${escapeHtml(ex.description)}</p>
+
+        <div class="kpi-grid mt-16">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Marks</div>
+            <div class="kpi-value">${ex.total_marks}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Total Questions</div>
+            <div class="kpi-value">${ex.total_questions}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Timing Mode</div>
+            <div class="kpi-value" style="font-size:1.15rem">${timingModeLabel(ex.timing_mode, ex.total_time_seconds)}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Attempts Used / Limit</div>
+            <div class="kpi-value" style="font-size:1.2rem">${limitDisplay}</div>
+          </div>
+        </div>
+
+        <h3 class="mt-24 mb-12">Section Architecture &amp; Marking Scheme</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Section</th>
+                <th>Question Type</th>
+                <th>Questions</th>
+                <th>Correct</th>
+                <th>Negative</th>
+                <th>Section Timer</th>
+                <th>Max Marks</th>
+              </tr>
+            </thead>
+            <tbody>${sectionsRows}</tbody>
+          </table>
+        </div>
+
+        <div class="demo-hint mt-16">
+          <strong>Exam Protocol:</strong>
+          ${
+            ex.timing_mode === "per_section"
+              ? "Each section has its own strict countdown timer. When a section timer expires, your responses are saved and you automatically move to the next section."
+              : ex.timing_mode === "overall"
+              ? "Sections share a combined countdown timer. You may navigate freely between sections until you submit or the timer expires."
+              : "This test has no time limit. Your elapsed time is still recorded for time-utilization analytics."
+          }
+          Questions and options are shuffled uniquely for your attempt.
+          <br/><strong>Proctoring Rule:</strong> Switching browser tabs or opening another app is prohibited. First brief switch (&le;15s) issues a final warning; leaving for &gt;15s or switching again auto-submits your test.
+        </div>
+
+        <div class="mt-24" style="display:flex; gap:12px; flex-wrap:wrap; align-items:center;">
+          ${
+            ex.status === "live" && ex.is_live_eligible !== false
+              ? inProg
+                ? `<button class="btn btn-primary btn-lg" onclick="startExamAttempt(${ex.id}, false)">Resume Active Attempt</button>
+                   ${attStat.can_start_new ? `<button class="btn btn-outline btn-lg" onclick="startExamAttempt(${ex.id}, true)">Start Fresh Attempt</button>` : ""}`
+                : attStat.can_start_new
+                ? `<button class="btn btn-primary btn-lg" onclick="startExamAttempt(${ex.id}, true)">Proceed to Exam &rarr;</button>`
+                : `<span class="badge badge-rose">Attempt Limit Reached (${attStat.used_attempts}/${attStat.max_attempts})</span>
+                   ${lastSub ? `<button class="btn btn-outline btn-lg" onclick="viewAttemptResult(${lastSub.id})">View Result &amp; Solutions</button>` : ""}`
+              : `<button class="btn btn-primary btn-lg" onclick="startPracticeAttempt(${ex.id})">Start Unproctored Practice &rarr;</button>
+                 <span class="badge badge-indigo">Unlimited • No Rank Saved</span>`
+          }
+        </div>
+      </div>
+
+      ${
+        ex.top_leaderboard?.length
+          ? `
+        <div class="glass-card">
+          <h3 class="mb-12">Current Top Rankings</h3>
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead><tr><th>Rank</th><th>Candidate</th><th>Category</th><th>Score</th><th>Accuracy</th><th>Time</th></tr></thead>
+              <tbody>
+                ${ex.top_leaderboard
+                  .map(
+                    (r) => `
+                  <tr>
+                    <td class="mono"><strong>#${r.rank}</strong></td>
+                    <td>${escapeHtml(r.username)}</td>
+                    <td><span class="badge badge-slate">${escapeHtml(r.campus_type)}${r.class_name ? ` • ${escapeHtml(r.class_name)}` : ""}</span></td>
+                    <td class="mono">${r.total_score} / ${r.max_score}</td>
+                    <td class="mono">${r.accuracy}%</td>
+                    <td class="mono">${formatReadableTime(r.total_time_spent_seconds)}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </div>`
+          : ""
+      }
+    `;
+    document.getElementById("exam-briefing-content").innerHTML = html;
+    navigateTo("exam-briefing");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function startPracticeAttempt(examId) {
+  try {
+    stopRunnerTimer();
+    const data = await apiRequest("POST", `/api/practice/${examId}/start`, {});
+    const exam = data.exam;
+    const questionTimes = {};
+    const sectionTimes = {};
+    exam.sections.forEach((s) => {
+      sectionTimes[String(s.id)] = 0;
+      s.questions.forEach((q) => {
+        questionTimes[String(q.id)] = 0;
+      });
+    });
+
+    ExamSession = {
+      attemptId: null,
+      practiceMode: true,
+      proctoringEnabled: false,
+      questionOrder: data.question_order,
+      optionOrder: data.option_order,
+      exam,
+      answers: {},
+      reviewFlags: {},
+      questionTimes,
+      sectionTimes,
+      totalElapsed: 0,
+      activeSecIdx: 0,
+      activeQIdx: 0,
+      activeLanguage: "primary",
+      lockedSections: new Set(),
+      proctorWarnings: 0,
+      frozen: false,
+      submitting: false,
+    };
+
+    navigateTo("exam-runner");
+    renderExamRunner();
+    startRunnerTicker();
+    showToast("Practice mode started (proctoring disabled, results not stored).", "info");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+async function startExamAttempt(examId, forceNew = false) {
+  try {
+    stopRunnerTimer();
+    await ensureFullscreenBeforeExam();
+    const data = await apiRequest("POST", `/api/exams/${examId}/start`, { force_new: forceNew });
+    const exam = data.exam;
+
+    const answers = {};
+    const reviewFlags = {};
+    const questionTimes = {};
+    const sectionTimes = Object.assign({}, data.section_time_spent || {});
+
+    exam.sections.forEach((s) => {
+      if (sectionTimes[String(s.id)] === undefined) sectionTimes[String(s.id)] = 0;
+      s.questions.forEach((q) => {
+        if (q.user_answer !== null && q.user_answer !== undefined) answers[String(q.id)] = q.user_answer;
+        if (q.is_marked_for_review) reviewFlags[String(q.id)] = true;
+        questionTimes[String(q.id)] = q.time_spent_seconds || 0;
+      });
+    });
+
+    ExamSession = {
+      attemptId: data.attempt_id,
+      practiceMode: false,
+      proctoringEnabled: true,
+      exam,
+      answers,
+      reviewFlags,
+      questionTimes,
+      sectionTimes,
+      totalElapsed: data.total_time_spent_seconds || 0,
+      activeSecIdx: data.current_section_index || 0,
+      activeQIdx: 0,
+      activeLanguage: "primary",
+      lockedSections: new Set(),
+      proctorWarnings: data.proctor_warnings || 0,
+      frozen: Boolean(data.is_frozen),
+      submitting: false,
+    };
+
+    // If resuming a per_section timed exam, skip already-expired sections
+    if (exam.timing_mode === "per_section") {
+      for (let i = 0; i < exam.sections.length; i++) {
+        const s = exam.sections[i];
+        const spent = sectionTimes[String(s.id)] || 0;
+        if (s.time_limit_seconds > 0 && spent >= s.time_limit_seconds && i < exam.sections.length - 1) {
+          ExamSession.lockedSections.add(i);
+          ExamSession.activeSecIdx = i + 1;
+        } else {
+          break;
+        }
+      }
+    }
+
+    navigateTo("exam-runner");
+    renderExamRunner();
+    if (data.is_frozen) {
+      const live = await apiRequest("GET", `/api/attempts/${data.attempt_id}/status`);
+      if (live.status === "submitted") {
+        ExamSession = null;
+        await exitFullscreenSafely();
+        await viewAttemptResult(data.attempt_id);
+        return;
+      }
+      showFrozenLockScreen(live);
+    } else {
+      startRunnerTicker();
+      startProctoringListeners();
+      saveRunnerProgressSilent();
+    }
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+function startRunnerTicker() {
+  if (RunnerTimerHandle) {
+    clearInterval(RunnerTimerHandle);
+    RunnerTimerHandle = null;
+  }
+  let autoSaveCounter = 0;
+
+  RunnerTimerHandle = setInterval(async () => {
+    if (!ExamSession || ExamSession.submitting) return;
+    const exam = ExamSession.exam;
+    const sec = exam.sections[ExamSession.activeSecIdx];
+    const q = sec?.questions[ExamSession.activeQIdx];
+
+    ExamSession.totalElapsed += 1;
+    if (sec) {
+      const sk = String(sec.id);
+      ExamSession.sectionTimes[sk] = (ExamSession.sectionTimes[sk] || 0) + 1;
+    }
+    if (q) {
+      const qk = String(q.id);
+      ExamSession.questionTimes[qk] = (ExamSession.questionTimes[qk] || 0) + 1;
+    }
+
+    updateTimerDisplay();
+
+    autoSaveCounter += 1;
+    if (autoSaveCounter >= 5) {
+      autoSaveCounter = 0;
+      saveRunnerProgressSilent();
+    }
+
+    // Check expiration
+    if (exam.timing_mode === "overall" && exam.total_time_seconds > 0) {
+      if (ExamSession.totalElapsed >= exam.total_time_seconds) {
+        showToast("Time expired! Auto-submitting your exam...", "info");
+        await finalizeExamSubmission(true);
+      }
+    } else if (exam.timing_mode === "per_section" && sec && sec.time_limit_seconds > 0) {
+      const spentInSec = ExamSession.sectionTimes[String(sec.id)] || 0;
+      if (spentInSec >= sec.time_limit_seconds) {
+        ExamSession.lockedSections.add(ExamSession.activeSecIdx);
+        if (ExamSession.activeSecIdx < exam.sections.length - 1) {
+          showToast(`Time up for ${sec.title}. Moving to next section!`, "info");
+          ExamSession.activeSecIdx += 1;
+          ExamSession.activeQIdx = 0;
+          await saveRunnerProgressSilent();
+          renderExamRunner();
+        } else {
+          showToast("Final section time expired! Auto-submitting your exam...", "info");
+          await finalizeExamSubmission(true);
+        }
+      }
+    }
+  }, 1000);
+}
+
+function updateTimerDisplay() {
+  if (!ExamSession) return;
+  const exam = ExamSession.exam;
+  const sec = exam.sections[ExamSession.activeSecIdx];
+  const timerEl = document.getElementById("runner-main-timer");
+  const secTimerEl = document.getElementById("runner-sec-timer");
+  const qTimeEl = document.getElementById("runner-q-timer");
+
+  if (timerEl) {
+    if (exam.timing_mode === "overall" && exam.total_time_seconds > 0) {
+      const rem = Math.max(0, exam.total_time_seconds - ExamSession.totalElapsed);
+      timerEl.textContent = `Remaining: ${formatDuration(rem)}`;
+      timerEl.classList.toggle("warning", rem <= 60);
+    } else if (exam.timing_mode === "per_section") {
+      const totalAllowed = exam.total_time_seconds || exam.sections.reduce((acc, s) => acc + (s.time_limit_seconds || 0), 0);
+      const remAll = Math.max(0, totalAllowed - ExamSession.totalElapsed);
+      timerEl.textContent = `Total Rem: ${formatDuration(remAll)}`;
+    } else {
+      timerEl.textContent = `Elapsed: ${formatDuration(ExamSession.totalElapsed)}`;
+    }
+  }
+
+  if (secTimerEl && sec) {
+    if (exam.timing_mode === "per_section" && sec.time_limit_seconds > 0) {
+      const spent = ExamSession.sectionTimes[String(sec.id)] || 0;
+      const remSec = Math.max(0, sec.time_limit_seconds - spent);
+      secTimerEl.textContent = `Section Rem: ${formatDuration(remSec)}`;
+      secTimerEl.classList.toggle("warning", remSec <= 30);
+    } else {
+      secTimerEl.textContent = `Sec Time: ${formatDuration(ExamSession.sectionTimes[String(sec.id)] || 0)}`;
+    }
+  }
+
+  if (qTimeEl && sec?.questions[ExamSession.activeQIdx]) {
+    const q = sec.questions[ExamSession.activeQIdx];
+    qTimeEl.textContent = `Q Time: ${formatDuration(ExamSession.questionTimes[String(q.id)] || 0)}`;
+  }
+}
+
+async function saveRunnerProgressSilent() {
+  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId) return;
+  try {
+    await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/save`, {
+      answers: ExamSession.answers,
+      review_flags: ExamSession.reviewFlags,
+      question_times: ExamSession.questionTimes,
+      section_times: ExamSession.sectionTimes,
+      total_time_spent_seconds: ExamSession.totalElapsed,
+      proctor_warnings: ExamSession.proctorWarnings || 0,
+      current_section_index: ExamSession.activeSecIdx || 0,
+    });
+  } catch {
+    // Silent autosave
+  }
+}
+
+function switchRunnerLanguage(lang) {
+  if (!ExamSession) return;
+  ExamSession.activeLanguage = lang === "alt" ? "alt" : "primary";
+  renderExamRunner();
+}
+
+function renderExamRunner() {
+  if (!ExamSession) return;
+  const exam = ExamSession.exam;
+  const sec = exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  const qk = String(q.id);
+  const currentAns = ExamSession.answers[qk];
+  const isReviewed = Boolean(ExamSession.reviewFlags[qk]);
+  const hasAlt = Boolean(q.has_alt_language);
+  const useAlt = hasAlt && ExamSession.activeLanguage === "alt";
+  const displayPrompt = (useAlt && q.prompt_alt) ? q.prompt_alt : q.prompt;
+  const altLangLabel = q.secondary_language || "Hindi";
+
+  const secTabsHtml = exam.sections
+    .map((s, idx) => {
+      const isLocked = ExamSession.lockedSections.has(idx) || (exam.timing_mode === "per_section" && idx !== ExamSession.activeSecIdx);
+      const isActive = idx === ExamSession.activeSecIdx;
+      return `
+        <button class="sec-pill ${isActive ? "active" : ""} ${isLocked && !isActive ? "locked" : ""}"
+                onclick="switchRunnerSection(${idx})" ${isLocked && !isActive ? "disabled" : ""}>
+          ${idx + 1}. ${escapeHtml(s.title)}
+        </button>
+      `;
+    })
+    .join("");
+
+  let inputHtml = "";
+  if (q.question_type === "single_choice" || q.question_type === "true_false") {
+    inputHtml = `<div class="option-list">
+      ${q.options
+        .map((opt, idx) => {
+          const isSelected = String(currentAns || "") === String(opt.id);
+          const displayKey = q.question_type === "true_false" ? (opt.id === "True" ? "T" : "F") : String.fromCharCode(65 + idx);
+          const optText = (useAlt && opt.text_alt) ? opt.text_alt : opt.text;
+          return `
+            <div class="option-item ${isSelected ? "selected" : ""}" onclick="selectSingleOptionByIdx(${idx})">
+              <div class="option-key">${displayKey}</div>
+              <div>${escapeHtml(optText)}</div>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>`;
+  } else if (q.question_type === "multi_choice") {
+    const selectedSet = new Set(Array.isArray(currentAns) ? currentAns.map(String) : []);
+    inputHtml = `<p class="muted mb-12" style="font-size:0.84rem">Select ALL correct options (Partial credit: +1/4th mark per correct option if no wrong option selected; negative mark if any wrong option selected):</p>
+    <div class="option-list">
+      ${q.options
+        .map((opt, idx) => {
+          const isSelected = selectedSet.has(String(opt.id));
+          const displayKey = String.fromCharCode(65 + idx);
+          const optText = (useAlt && opt.text_alt) ? opt.text_alt : opt.text;
+          return `
+            <div class="option-item ${isSelected ? "selected" : ""}" onclick="toggleMultiOptionByIdx(${idx})">
+              <div class="option-key">${isSelected ? "&#10003;" : displayKey}</div>
+              <div>${escapeHtml(optText)}</div>
+            </div>
+          `;
+        })
+        .join("")}
+    </div>`;
+  } else if (q.question_type === "numerical") {
+    inputHtml = `
+      <div class="form-group" style="max-width:340px">
+        <label>Enter Numerical Answer</label>
+        <input type="number" step="any" class="input-ctrl w-full mono" id="runner-text-input"
+               value="${currentAns !== undefined && currentAns !== null ? escapeHtml(currentAns) : ""}"
+               placeholder="e.g. 42.5" oninput="setTextAnswer(this.value)" />
+      </div>
+    `;
+  } else if (q.question_type === "one_word") {
+    inputHtml = `
+      <div class="form-group" style="max-width:420px">
+        <label>Enter One-Word Answer (case-insensitive)</label>
+        <input type="text" class="input-ctrl w-full" id="runner-text-input"
+               value="${currentAns !== undefined && currentAns !== null ? escapeHtml(currentAns) : ""}"
+               placeholder="Type single word..." oninput="setTextAnswer(this.value)" />
+      </div>
+    `;
+  }
+
+  const paletteHtml = sec.questions
+    .map((sq, idx) => {
+      const sqk = String(sq.id);
+      const ans = ExamSession.answers[sqk];
+      const hasAns = ans !== undefined && ans !== null && ans !== "" && !(Array.isArray(ans) && ans.length === 0);
+      const rev = Boolean(ExamSession.reviewFlags[sqk]);
+      const cls = [
+        "pal-btn",
+        hasAns ? "answered" : "",
+        rev ? "review" : "",
+        idx === ExamSession.activeQIdx ? "current" : "",
+      ].join(" ");
+      return `<button class="${cls}" onclick="jumpToQuestion(${idx})">${idx + 1}</button>`;
+    })
+    .join("");
+
+  const isLastInSection = ExamSession.activeQIdx === sec.questions.length - 1;
+  const isLastSection = ExamSession.activeSecIdx === exam.sections.length - 1;
+
+  const pw = ExamSession.proctorWarnings || 0;
+  const proctorBadgeHtml = ExamSession.practiceMode
+    ? `<span class="badge badge-indigo" id="runner-proctor-badge">Practice Mode (No Proctoring)</span>`
+    : pw > 0
+    ? `<span class="badge badge-rose" id="runner-proctor-badge">Proctor Warning: ${pw}/1 (Final)</span>`
+    : `<span class="badge badge-emerald" id="runner-proctor-badge">Proctoring Active</span>`;
+
+  document.getElementById("exam-runner-content").innerHTML = `
+    <div class="runner-topbar">
+      <div>
+        <div class="eyebrow">${escapeHtml(exam.subject)} • ${escapeHtml(exam.level)} ${proctorBadgeHtml}</div>
+        <strong style="font-size:1.05rem">${escapeHtml(exam.title)}</strong>
+      </div>
+      <div class="timer-box">
+        <div class="timer-pill" id="runner-sec-timer">--:--</div>
+        <div class="timer-pill" id="runner-main-timer">--:--</div>
+        <button class="btn btn-primary" onclick="confirmAndSubmitExam()">Submit Exam</button>
+      </div>
+    </div>
+
+    <div class="section-bar">${secTabsHtml}</div>
+
+    <div class="runner-layout">
+      <div class="glass-card question-stage">
+        <div>
+          <div class="q-header">
+            <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+              <span class="badge badge-cyan">Question ${ExamSession.activeQIdx + 1} of ${sec.questions.length}</span>
+              <span class="badge badge-indigo">${qTypeLabel(q.question_type)}</span>
+              <span class="badge badge-emerald">+${q.effective_marks} Marks</span>
+              <span class="badge badge-rose">${q.effective_negative_marks > 0 ? `-${q.effective_negative_marks} Neg` : "No Negative"}</span>
+            </div>
+            <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
+              ${
+                hasAlt
+                  ? `<div class="lang-switch" id="runner-lang-switch" title="Switch Question Language">
+                      <button type="button" class="lang-btn ${!useAlt ? "active" : ""}" onclick="switchRunnerLanguage('primary')">English</button>
+                      <button type="button" class="lang-btn ${useAlt ? "active" : ""}" onclick="switchRunnerLanguage('alt')">${escapeHtml(altLangLabel)}</button>
+                    </div>`
+                  : ""
+              }
+              <span class="mono muted" id="runner-q-timer" style="font-size:0.84rem">Q Time: 00:00</span>
+            </div>
+          </div>
+
+          <div class="q-prompt">${escapeHtml(displayPrompt)}</div>
+          ${inputHtml}
+        </div>
+
+        <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px; padding-top:16px; border-top:1px solid var(--border-subtle)">
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-ghost btn-sm" onclick="toggleReviewFlag()">
+              ${isReviewed ? "Unmark Review" : "Mark for Review"}
+            </button>
+            <button class="btn btn-ghost btn-sm" onclick="clearCurrentAnswer()">Clear Response</button>
+          </div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="btn btn-ghost" onclick="prevQuestion()" ${ExamSession.activeQIdx === 0 ? "disabled" : ""}>&larr; Previous</button>
+            ${
+              !isLastInSection
+                ? `<button class="btn btn-primary" onclick="nextQuestion()">Save &amp; Next &rarr;</button>`
+                : !isLastSection
+                ? `<button class="btn btn-outline" onclick="advanceNextSection()">Next Section &rarr;</button>`
+                : `<button class="btn btn-primary" onclick="confirmAndSubmitExam()">Finish &amp; Submit</button>`
+            }
+          </div>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <h3 style="margin:0 0 4px; font-size:1rem">${escapeHtml(sec.title)}</h3>
+        <p class="muted" style="font-size:0.78rem; margin:0 0 10px">${escapeHtml(sec.description || "Question Navigator")}</p>
+        <div class="palette-grid">${paletteHtml}</div>
+        <div style="display:flex; flex-direction:column; gap:6px; font-size:0.78rem; color:var(--text-secondary); margin-top:12px;">
+          <div><span class="badge badge-emerald">Green</span> Answered</div>
+          <div><span class="badge badge-amber">Amber</span> Marked for Review</div>
+          <div><span class="badge badge-cyan">Cyan Border</span> Current Question</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  updateTimerDisplay();
+}
+
+function selectSingleOptionByIdx(optIdx) {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  const opt = q?.options?.[optIdx];
+  if (!opt) return;
+  ExamSession.answers[String(q.id)] = opt.id;
+  renderExamRunner();
+}
+
+function toggleMultiOptionByIdx(optIdx) {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  const opt = q?.options?.[optIdx];
+  if (!opt) return;
+  const optId = opt.id;
+  const qk = String(q.id);
+  const cur = Array.isArray(ExamSession.answers[qk]) ? [...ExamSession.answers[qk]] : [];
+  const idx = cur.indexOf(optId);
+  if (idx >= 0) cur.splice(idx, 1);
+  else cur.push(optId);
+  ExamSession.answers[qk] = cur;
+  renderExamRunner();
+}
+
+function setTextAnswer(val) {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  ExamSession.answers[String(q.id)] = val;
+}
+
+function clearCurrentAnswer() {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  delete ExamSession.answers[String(q.id)];
+  renderExamRunner();
+}
+
+function toggleReviewFlag() {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const q = sec.questions[ExamSession.activeQIdx];
+  const qk = String(q.id);
+  ExamSession.reviewFlags[qk] = !ExamSession.reviewFlags[qk];
+  renderExamRunner();
+}
+
+function jumpToQuestion(idx) {
+  ExamSession.activeQIdx = idx;
+  saveRunnerProgressSilent();
+  renderExamRunner();
+}
+
+function prevQuestion() {
+  if (ExamSession.activeQIdx > 0) {
+    ExamSession.activeQIdx -= 1;
+    saveRunnerProgressSilent();
+    renderExamRunner();
+  }
+}
+
+function nextQuestion() {
+  const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  if (ExamSession.activeQIdx < sec.questions.length - 1) {
+    ExamSession.activeQIdx += 1;
+    saveRunnerProgressSilent();
+    renderExamRunner();
+  }
+}
+
+function switchRunnerSection(idx) {
+  if (ExamSession.exam.timing_mode === "per_section") return;
+  ExamSession.activeSecIdx = idx;
+  ExamSession.activeQIdx = 0;
+  saveRunnerProgressSilent();
+  renderExamRunner();
+}
+
+async function advanceNextSection() {
+  if (ExamSession.activeSecIdx < ExamSession.exam.sections.length - 1) {
+    if (ExamSession.exam.timing_mode === "per_section") {
+      const confirmed = await showConfirmDialog({
+        title: "Proceed to Next Section?",
+        message: "This exam uses per-section timers. Once you move to the next section, you cannot return to this section.",
+        confirmText: "Proceed to Next Section",
+        cancelText: "Stay in Section",
+      });
+      if (!confirmed) return;
+      ExamSession.lockedSections.add(ExamSession.activeSecIdx);
+    }
+    ExamSession.activeSecIdx += 1;
+    ExamSession.activeQIdx = 0;
+    saveRunnerProgressSilent();
+    renderExamRunner();
+  }
+}
+
+async function confirmAndSubmitExam() {
+  if (!ExamSession) return;
+  const totalQs = ExamSession.exam.total_questions;
+  const answeredCnt = Object.values(ExamSession.answers).filter(
+    (v) => v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0)
+  ).length;
+  const confirmed = await showConfirmDialog({
+    title: "Submit Examination?",
+    message: `You have answered ${answeredCnt} of ${totalQs} questions. Once submitted, your attempt will be graded and locked.`,
+    confirmText: "Submit Exam Now",
+    cancelText: "Review Answers",
+  });
+  if (!confirmed) return;
+  finalizeExamSubmission(false);
+}
+
+async function finalizeExamSubmission(auto = false, autoReason = "") {
+  if (!ExamSession || ExamSession.submitting) return;
+  ExamSession.submitting = true;
+  const pw = ExamSession.proctorWarnings || 0;
+  const isPractice = Boolean(ExamSession.practiceMode);
+  stopRunnerTimer();
+  await exitFullscreenSafely();
+  try {
+    let result;
+    if (isPractice) {
+      result = await apiRequest("POST", `/api/practice/${ExamSession.exam.id}/evaluate`, {
+        answers: ExamSession.answers,
+        question_times: ExamSession.questionTimes,
+        section_times: ExamSession.sectionTimes,
+        total_time_spent_seconds: ExamSession.totalElapsed,
+        question_order: ExamSession.questionOrder,
+        option_order: ExamSession.optionOrder,
+      });
+      ExamSession = null;
+      showToast("Practice session evaluated (not saved to DB).", "success");
+    } else {
+      result = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/submit`, {
+        answers: ExamSession.answers,
+        review_flags: ExamSession.reviewFlags,
+        question_times: ExamSession.questionTimes,
+        section_times: ExamSession.sectionTimes,
+        total_time_spent_seconds: ExamSession.totalElapsed,
+        proctor_warnings: pw,
+        auto_submitted_reason: autoReason || "",
+      });
+      ExamSession = null;
+      if (!auto) {
+        showToast("Exam submitted & evaluated!", "success");
+      } else if (autoReason) {
+        showToast(autoReason, "error");
+      }
+    }
+    renderResultReport(result);
+    navigateTo("result");
+  } catch (err) {
+    if (ExamSession) ExamSession.submitting = false;
+    showToast(err.message, "error");
+  }
+}
+
+async function viewAttemptResult(attemptId) {
+  try {
+    const result = await apiRequest("GET", `/api/attempts/${attemptId}/result`);
+    renderResultReport(result);
+    navigateTo("result");
+  } catch (err) {
+    showToast(err.message, "error");
+  }
+}
+
+let LastResultData = null;
+
+function renderResultReport(res) {
+  LastResultData = res;
+  const isPractice = Boolean(res.is_practice);
+  const s = res.summary;
+  const rk = res.ranking || {};
+  const pc = res.peer_comparison || {};
+  const tu = res.time_utilization;
+
+  const maxScoreRef = isPractice ? Math.max(s.max_score, 1) : Math.max(s.max_score, pc.topper_score || 0, 1);
+  const yourPctBar = Math.max(0, Math.min(100, ((isPractice ? s.total_score : pc.your_score) / maxScoreRef) * 100));
+  const avgPctBar = isPractice ? 0 : Math.max(0, Math.min(100, ((pc.avg_score || 0) / maxScoreRef) * 100));
+  const topPctBar = isPractice ? 0 : Math.max(0, Math.min(100, ((pc.topper_score || 0) / maxScoreRef) * 100));
+
+  const totalT = Math.max(1, tu.time_on_correct_seconds + tu.time_on_incorrect_seconds + tu.time_on_unattempted_seconds);
+  const pctTCorr = Math.round((tu.time_on_correct_seconds / totalT) * 100);
+  const pctTIncorr = Math.round((tu.time_on_incorrect_seconds / totalT) * 100);
+  const pctTUnatt = Math.max(0, 100 - pctTCorr - pctTIncorr);
+
+  const secComparisonRows = tu.sections
+    .map(
+      (sec) => `
+    <tr>
+      <td><strong>${escapeHtml(sec.title)}</strong><div class="muted" style="font-size:0.75rem">${qTypeLabel(sec.question_type)}</div></td>
+      <td class="mono">${sec.score} / ${sec.max_marks}</td>
+      ${isPractice ? "" : `<td class="mono">${sec.peer_avg_score}</td>`}
+      <td class="mono">${sec.accuracy}%</td>
+      <td class="mono">${sec.correct}C / ${sec.incorrect}W / ${sec.unattempted}U</td>
+      <td class="mono">${formatReadableTime(sec.time_spent_seconds)}</td>
+      ${isPractice ? "" : `<td class="mono">${formatReadableTime(sec.peer_avg_time_seconds)}</td>`}
+    </tr>
+  `
+    )
+    .join("");
+
+  const leaderboardRows = !isPractice && res.leaderboard
+    ? res.leaderboard
+        .map(
+          (row) => `
+        <tr class="${row.user_id === res.user.id ? "highlight-row" : ""}">
+          <td class="mono"><strong>#${row.rank}</strong></td>
+          <td>
+            ${escapeHtml(row.username)}
+            ${row.user_id === res.user.id ? `<span class="badge badge-cyan">YOU</span>` : ""}
+          </td>
+          <td><span class="badge badge-slate">${escapeHtml(row.campus_type)}${row.class_name ? ` • ${escapeHtml(row.class_name)}` : ""}</span></td>
+          <td class="mono"><strong>${row.total_score}</strong> / ${row.max_score}</td>
+          <td class="mono">${row.percentage}%</td>
+          <td class="mono">${row.accuracy}%</td>
+          <td class="mono">${formatReadableTime(row.total_time_spent_seconds)}</td>
+        </tr>
+      `
+        )
+        .join("")
+    : "";
+
+  const backTarget = window.AppState.user?.role === "admin" ? "admin" : "student-dashboard";
+
+  document.getElementById("result-content").innerHTML = `
+    <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+      <button class="btn btn-ghost btn-sm" onclick="navigateTo('${backTarget}')">&larr; Back to Dashboard</button>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        ${isPractice ? `<span class="badge badge-indigo">PRACTICE SESSION • UNRANKED • NOT SAVED TO DB</span>` : ""}
+        <span class="badge badge-indigo">${escapeHtml(res.exam_subject)} • ${escapeHtml(res.exam_target_category || "General")} • ${escapeHtml(res.exam_scope)} • ${escapeHtml(res.exam_level)}</span>
+      </div>
+    </div>
+
+    <div class="glass-card mb-20">
+      <span class="eyebrow">${isPractice ? "PRACTICE SELF-EVALUATION REPORT" : "EVALUATION REPORT"}</span>
+      <h2 style="margin:0 0 6px">${escapeHtml(res.exam_title)}</h2>
+      <p class="muted" style="margin:0 0 18px">Candidate: <strong>${escapeHtml(res.user.username)}</strong> (${escapeHtml(res.user.campus_type)})</p>
+      ${
+        isPractice
+          ? `<div class="demo-hint mb-12" style="margin-top:0;"><strong>Practice Mode:</strong> Unlimited practice attempts allowed. This score is ephemeral — it is <strong>not saved</strong> to the database and <strong>no rank</strong> is generated.</div>`
+          : ""
+      }
+      ${
+        !isPractice && s.auto_submitted_reason
+          ? `<div class="demo-hint mb-12" style="border-color:rgba(244,63,94,0.55); color:#fecdd3;"><strong>Auto-Submitted:</strong> ${escapeHtml(s.auto_submitted_reason)}</div>`
+          : ""
+      }
+
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <div class="kpi-label">Final Score</div>
+          <div class="kpi-value" style="color:var(--cyan)">${s.total_score} <span style="font-size:1rem;color:var(--text-muted)">/ ${s.max_score}</span></div>
+          <div class="kpi-sub">${s.percentage}% • +${s.positive_marks} / -${s.negative_deducted}</div>
+        </div>
+        ${
+          isPractice
+            ? `<div class="kpi-card">
+                <div class="kpi-label">Session Mode</div>
+                <div class="kpi-value" style="color:var(--indigo); font-size:1.2rem;">Practice Only</div>
+                <div class="kpi-sub">No Rank Generated • Not Stored</div>
+              </div>`
+            : `<div class="kpi-card">
+                <div class="kpi-label">Cohort Rank</div>
+                <div class="kpi-value" style="color:var(--indigo)">#${rk.attempt_rank} <span style="font-size:1rem;color:var(--text-muted)">of ${rk.total_attempts}</span></div>
+                <div class="kpi-sub">Percentile: ${rk.percentile}%ile (Leaderboard #${rk.user_leaderboard_rank}/${rk.total_candidates})</div>
+              </div>`
+        }
+        <div class="kpi-card">
+          <div class="kpi-label">Accuracy</div>
+          <div class="kpi-value" style="color:var(--emerald)">${s.accuracy}%</div>
+          <div class="kpi-sub">${s.correct_count} Correct • ${s.incorrect_count} Wrong • ${s.unattempted_count} Skipped</div>
+        </div>
+        <div class="kpi-card">
+          <div class="kpi-label">Time Utilized</div>
+          <div class="kpi-value">${formatReadableTime(s.total_time_spent_seconds)}</div>
+          <div class="kpi-sub">Avg ${tu.avg_seconds_per_question}s / question</div>
+        </div>
+      </div>
+
+      ${
+        !isPractice && res.leaderboard && res.leaderboard.length
+          ? `<div class="top5-rank-box mt-16" id="result-top5-panel">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+                <strong style="font-size:0.94rem">Top ${Math.min(5, res.leaderboard.length)} Students &amp; Marks (View Only)</strong>
+                <span class="muted" style="font-size:0.78rem">${res.leaderboard.length} total ranked candidate${res.leaderboard.length === 1 ? "" : "s"}</span>
+              </div>
+              <div class="table-wrap">
+                <table class="data-table concise-table">
+                  <thead><tr><th>Rank</th><th>Student</th><th>Marks</th><th>Percentage</th></tr></thead>
+                  <tbody>
+                    ${res.leaderboard
+                      .slice(0, 5)
+                      .map(
+                        (r) => `
+                      <tr class="${r.user_id === res.user.id ? "highlight-row" : ""}">
+                        <td class="mono"><strong>#${r.rank}</strong></td>
+                        <td>${escapeHtml(r.username)} ${r.user_id === res.user.id ? `<span class="badge badge-cyan">YOU</span>` : ""}</td>
+                        <td class="mono"><strong>${r.total_score}</strong> / ${r.max_score}</td>
+                        <td class="mono">${r.percentage}%</td>
+                      </tr>`
+                      )
+                      .join("")}
+                  </tbody>
+                </table>
+              </div>
+            </div>`
+          : ""
+      }
+    </div>
+
+    <!-- Peer Comparison & Time Utilization -->
+    <div class="${isPractice ? "" : "form-grid-2 "}mb-20">
+      ${
+        isPractice
+          ? ""
+          : `<div class="glass-card">
+              <h3 style="margin:0 0 14px">Peer Comparison Benchmark</h3>
+              <div class="mb-12">
+                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                  <span>Your Score</span><strong class="mono">${pc.your_score} / ${s.max_score}</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-cyan" style="width:${yourPctBar}%"></div></div>
+              </div>
+              <div class="mb-12">
+                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                  <span>Cohort Average Score</span><strong class="mono">${pc.avg_score} (Median: ${pc.median_score})</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${avgPctBar}%"></div></div>
+              </div>
+              <div class="mb-12">
+                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                  <span>Topper Score</span><strong class="mono">${pc.topper_score}</strong>
+                </div>
+                <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${topPctBar}%"></div></div>
+              </div>
+              <div class="demo-hint">
+                Accuracy: <strong>You ${pc.your_accuracy}%</strong> vs <strong>Cohort Avg ${pc.avg_accuracy}%</strong><br/>
+                Completion Time: <strong>You ${formatReadableTime(pc.your_time_seconds)}</strong> vs <strong>Avg ${formatReadableTime(pc.avg_time_seconds)}</strong> vs <strong>Topper ${formatReadableTime(pc.topper_time_seconds)}</strong>
+              </div>
+            </div>`
+      }
+
+      <div class="glass-card">
+        <h3 style="margin:0 0 14px">Time Utilization Breakdown</h3>
+        <div class="mb-12">
+          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+            <span>Time on Correct Answers</span><strong class="mono">${formatReadableTime(tu.time_on_correct_seconds)} (${pctTCorr}%)</strong>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${pctTCorr}%"></div></div>
+        </div>
+        <div class="mb-12">
+          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+            <span>Time on Incorrect Answers</span><strong class="mono">${formatReadableTime(tu.time_on_incorrect_seconds)} (${pctTIncorr}%)</strong>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-amber" style="width:${pctTIncorr}%"></div></div>
+        </div>
+        <div class="mb-12">
+          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+            <span>Time on Unattempted Questions</span><strong class="mono">${formatReadableTime(tu.time_on_unattempted_seconds)} (${pctTUnatt}%)</strong>
+          </div>
+          <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${pctTUnatt}%"></div></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Section-wise Time & Score -->
+    <div class="glass-card mb-20">
+      <h3 style="margin:0 0 14px">${isPractice ? "Section-Wise Practice Breakdown" : "Section-Wise Score &amp; Time Utilization vs Peers"}</h3>
+      <div class="table-wrap">
+        <table class="data-table">
+          <thead>
+            <tr>
+              <th>Section</th>
+              <th>Your Score</th>
+              ${isPractice ? "" : "<th>Peer Avg Score</th>"}
+              <th>Accuracy</th>
+              <th>Breakdown</th>
+              <th>Your Time</th>
+              ${isPractice ? "" : "<th>Peer Avg Time</th>"}
+            </tr>
+          </thead>
+          <tbody>${secComparisonRows}</tbody>
+        </table>
+      </div>
+    </div>
+
+    ${
+      !isPractice && leaderboardRows
+        ? `<!-- Leaderboard -->
+          <div class="glass-card mb-20">
+            <h3 style="margin:0 0 14px">Rankings &amp; Peer Leaderboard</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Rank</th><th>Candidate</th><th>Category</th><th>Score</th><th>%</th><th>Accuracy</th><th>Time</th></tr>
+                </thead>
+                <tbody>${leaderboardRows}</tbody>
+              </table>
+            </div>
+          </div>`
+        : ""
+    }
+
+    <!-- Detailed Solutions -->
+    <div class="glass-card">
+      <div class="section-head" style="margin-bottom:16px">
+        <div>
+          <h3 style="margin:0">Detailed Question Solutions</h3>
+          <p class="muted" style="margin:4px 0 0; font-size:0.84rem">Review your answers, official solutions, and peer accuracy per question.</p>
+        </div>
+        <div class="filter-bar">
+          <select id="sol-filter-status" class="input-ctrl" onchange="renderSolutionsList()">
+            <option value="all">All Questions</option>
+            <option value="correct">Correct Only</option>
+            <option value="incorrect">Incorrect Only</option>
+            <option value="unattempted">Unattempted Only</option>
+          </select>
+        </div>
+      </div>
+      <div id="solutions-list-container"></div>
+    </div>
+  `;
+
+  renderSolutionsList();
+}
+
+function renderSolutionsList() {
+  if (!LastResultData) return;
+  const filter = document.getElementById("sol-filter-status")?.value || "all";
+  const list = LastResultData.solutions.filter((sol) => {
+    if (filter === "correct") return sol.is_correct === 1 || sol.is_correct === 2;
+    if (filter === "incorrect") return sol.is_correct === 0;
+    if (filter === "unattempted") return sol.is_correct === null;
+    return true;
+  });
+
+  const container = document.getElementById("solutions-list-container");
+  if (!list.length) {
+    container.innerHTML = `<div class="muted">No questions match this filter.</div>`;
+    return;
+  }
+
+  container.innerHTML = list
+    .map((sol) => {
+      const statusCls =
+        sol.is_correct === 1
+          ? "correct"
+          : sol.is_correct === 2
+          ? "partial"
+          : sol.is_correct === 0
+          ? "incorrect"
+          : "unattempted";
+      const statusBadge =
+        sol.is_correct === 1
+          ? `<span class="badge badge-emerald">Correct (+${sol.marks_awarded})</span>`
+          : sol.is_correct === 2
+          ? `<span class="badge badge-cyan">Partial (+${sol.marks_awarded})</span>`
+          : sol.is_correct === 0
+          ? `<span class="badge badge-rose">Incorrect (${sol.marks_awarded})</span>`
+          : `<span class="badge badge-amber">Unattempted (0)</span>`;
+
+      const displayedOptions = (sol.options || []).map((o, idx) => ({
+        ...o,
+        displayId: sol.question_type === "true_false" ? o.id : String.fromCharCode(65 + idx),
+      }));
+      const optById = new Map(displayedOptions.map((o) => [String(o.id), o]));
+
+      const fmtAns = (val) => {
+        if (val === null || val === undefined || val === "") return "None";
+        if (Array.isArray(val)) {
+          return val
+            .map((id) => {
+              const found = optById.get(String(id));
+              return found ? `${found.displayId} (${found.text})` : String(id);
+            })
+            .join(", ");
+        }
+        if (typeof val === "object" && "value" in val) return `${val.value} (±${val.tolerance || 0})`;
+        const found = optById.get(String(val));
+        if (found && sol.question_type !== "true_false") {
+          return `${found.displayId} (${found.text})`;
+        }
+        return String(val);
+      };
+
+      const optsHtml = displayedOptions.length
+        ? `<div class="exam-sec-chips mb-12">
+            ${displayedOptions
+              .map(
+                (o) =>
+                  `<span class="sec-chip"><strong>${escapeHtml(o.displayId)}:</strong> ${escapeHtml(o.text)}</span>`
+              )
+              .join("")}
+          </div>`
+        : "";
+
+      return `
+        <div class="glass-card solution-card ${statusCls}">
+          <div style="display:flex; justify-content:space-between; flex-wrap:wrap; gap:8px; margin-bottom:8px;">
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+              <span class="badge badge-slate">${escapeHtml(sol.section_title)} • Q${sol.question_number}</span>
+              <span class="badge badge-indigo">${qTypeLabel(sol.question_type)}</span>
+              ${statusBadge}
+            </div>
+            <div class="mono muted" style="font-size:0.8rem">
+              Your Time: ${sol.time_spent_seconds}s${
+                LastResultData.is_practice
+                  ? ""
+                  : ` (Peer Avg: ${sol.peer_avg_time_seconds}s) • Peer Accuracy: ${sol.peer_accuracy_pct}%`
+              }
+            </div>
+          </div>
+          <div style="font-weight:500; margin-bottom:10px; white-space:pre-wrap">${escapeHtml(sol.prompt)}</div>
+          ${optsHtml}
+          <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:0.88rem;">
+            <div>Your Answer: <strong class="mono">${escapeHtml(fmtAns(sol.user_answer))}</strong></div>
+            <div>Correct Answer: <strong class="mono" style="color:var(--emerald)">${escapeHtml(fmtAns(sol.correct_answer))}</strong></div>
+          </div>
+          ${
+            sol.solution
+              ? `<div class="solution-box"><strong>Solution:</strong> ${escapeHtml(sol.solution)}</div>`
+              : ""
+          }
+        </div>
+      `;
+    })
+    .join("");
+}

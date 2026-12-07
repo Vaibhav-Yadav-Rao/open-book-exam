@@ -1,0 +1,51 @@
+[EXAM]
+TITLE: AI & Machine Learning Bilingual Checkpoint
+SUBJECT: Artificial Intelligence
+TARGET_CATEGORY: General
+SCOPE: Chapter
+LEVEL: Advance
+TIMING_MODE: per_section
+STATUS: draft
+DESCRIPTION: Multi-section bilingual assessment imported from Structured TXT markup.
+
+[SECTION]
+TITLE: Section 1 - Neural Architectures
+TYPE: single_choice
+TIME_LIMIT: 300
+MARKS: 4
+NEGATIVE: 1
+
+[QUESTION]
+PROMPT: Which mechanism enables Transformers to weigh relevance across all input tokens in parallel?
+ALT_LANG: Hindi
+PROMPT_ALT: कौन-सी तकनीक ट्रांसफॉर्मर मॉडल को सभी इनपुट टोकनों के बीच समानांतर रूप से संबंध (relevance) आंकने में सक्षम बनाती है?
+A) Max Pooling
+B) Self-Attention
+C) Recurrent Gating
+D) Batch Normalization
+A_ALT) मैक्स पूलिंग (Max Pooling)
+B_ALT) सेल्फ-अटेंशन (Self-Attention)
+C_ALT) रिकरंट गेटिंग (Recurrent Gating)
+D_ALT) बैच नॉर्मलाइजेशन (Batch Normalization)
+ANSWER: B
+DIFFICULTY: Medium
+TOPIC: Transformers
+SOLUTION: Self-attention computes pairwise token affinities across the entire sequence simultaneously.
+SOLUTION_ALT: सेल्फ-अटेंशन पूरे अनुक्रम में सभी टोकनों के बीच एक साथ संबंध की गणना करता है।
+
+[SECTION]
+TITLE: Section 2 - Optimization Math
+TYPE: numerical
+TIME_LIMIT: 240
+MARKS: 5
+NEGATIVE: 0
+
+[QUESTION]
+PROMPT: If a binary classifier achieves 80 True Positives and 20 False Positives, what is its Precision (0 to 1)?
+ALT_LANG: Hindi
+PROMPT_ALT: यदि किसी बाइनरी क्लासिफायर के 80 ट्रू पॉज़िटिव और 20 फॉल्स पॉज़िटिव हैं, तो उसकी प्रिसीजन (0 से 1 के बीच) क्या होगी?
+ANSWER: 0.8
+TOLERANCE: 0.01
+DIFFICULTY: Easy
+TOPIC: Evaluation Metrics
+SOLUTION: Precision = TP / (TP + FP) = 80 / 100 = 0.8.

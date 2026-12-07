@@ -1,0 +1,2 @@
+# Open Book Exam uses only the Python 3.11+ standard library (sqlite3, http.server, hashlib, json, csv, urllib).
+# No external PyPI packages are required.

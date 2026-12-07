@@ -1,0 +1,89 @@
+{
+  "exam": {
+    "title": "Modern Physics & Logic Bilingual Assessment",
+    "description": "Multi-section bilingual (English + Hindi) test imported via standardized JSON format.",
+    "subject": "Physics",
+    "target_category": "General",
+    "scope": "Unit",
+    "level": "Advance",
+    "timing_mode": "per_section",
+    "total_time_seconds": 900,
+    "status": "draft",
+    "randomize_questions": true,
+    "randomize_options": true
+  },
+  "sections": [
+    {
+      "title": "Section A: Quantum Optics",
+      "description": "Single best answer (+4, -1)",
+      "question_type": "single_choice",
+      "time_limit_seconds": 300,
+      "marks_per_question": 4,
+      "negative_marks": 1,
+      "questions": [
+        {
+          "prompt": "Which gauge boson mediates the electromagnetic interaction?",
+          "secondary_language": "Hindi",
+          "prompt_alt": "विद्युतचुंबकीय अन्योन्यक्रिया (electromagnetic interaction) का माध्यम कौन-सा गेज बोसॉन है?",
+          "options": [
+            {"id": "A", "text": "Gluon"},
+            {"id": "B", "text": "Photon"},
+            {"id": "C", "text": "W Boson"},
+            {"id": "D", "text": "Graviton"}
+          ],
+          "options_alt": [
+            {"id": "A", "text": "ग्लूऑन (Gluon)"},
+            {"id": "B", "text": "फोटॉन (Photon)"},
+            {"id": "C", "text": "W बोसॉन (W Boson)"},
+            {"id": "D", "text": "ग्रेविटॉन (Graviton)"}
+          ],
+          "correct_answer": "B",
+          "difficulty": "Easy",
+          "topic": "Quantum Electrodynamics",
+          "solution": "The photon is the force carrier for electromagnetic interactions.",
+          "solution_alt": "फोटॉन विद्युतचुंबकीय बल का वाहक कण है।"
+        }
+      ]
+    },
+    {
+      "title": "Section B: Multi-Select Waves",
+      "description": "Select all correct statements (+5, -1.5)",
+      "question_type": "multi_choice",
+      "time_limit_seconds": 300,
+      "marks_per_question": 5,
+      "negative_marks": 1.5,
+      "questions": [
+        {
+          "prompt": "Which phenomena directly demonstrate the wave nature of light?",
+          "secondary_language": "Hindi",
+          "prompt_alt": "निम्नलिखित में से कौन-सी घटनाएँ प्रकाश की तरंग प्रकृति को सीधे दर्शाती हैं?",
+          "options": ["Interference", "Photoelectric Effect", "Diffraction", "Compton Scattering"],
+          "options_alt": ["व्यतिकरण (Interference)", "प्रकाश-विद्युत प्रभाव (Photoelectric Effect)", "विवर्तन (Diffraction)", "कॉम्पटन प्रकीर्णन (Compton Scattering)"],
+          "correct_answer": ["A", "C"],
+          "difficulty": "Medium",
+          "topic": "Wave Optics",
+          "solution": "Interference and diffraction are wave phenomena; photoelectric effect and Compton scattering demonstrate particle nature."
+        }
+      ]
+    },
+    {
+      "title": "Section C: Numerical Evaluation",
+      "description": "Numerical answer with tolerance (+4, -0.5)",
+      "question_type": "numerical",
+      "time_limit_seconds": 300,
+      "marks_per_question": 4,
+      "negative_marks": 0.5,
+      "questions": [
+        {
+          "prompt": "If momentum of a particle doubles, what is the ratio of its new de Broglie wavelength to its original wavelength?",
+          "secondary_language": "Hindi",
+          "prompt_alt": "यदि किसी कण का संवेग दोगुना हो जाए, तो उसकी नई डी-ब्रोग्ली तरंगदैर्ध्य का मूल तरंगदैर्ध्य से अनुपात क्या होगा?",
+          "correct_answer": {"value": 0.5, "tolerance": 0.01},
+          "difficulty": "Medium",
+          "topic": "Matter Waves",
+          "solution": "lambda = h / p, so doubling p halves lambda (ratio = 0.5)."
+        }
+      ]
+    }
+  ]
+}

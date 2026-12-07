@@ -1,0 +1,8 @@
+.git
+.env
+ADMIN_CREDENTIALS.txt
+*.db
+*.db-wal
+*.db-shm
+__pycache__
+tests
