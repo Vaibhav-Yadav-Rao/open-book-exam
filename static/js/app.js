@@ -14,10 +14,52 @@ let AuthConfig = {
 document.addEventListener("DOMContentLoaded", async () => {
   initTheme();
   bindGlobalEvents();
-  await loadAuthConfig();
-  await restoreSession();
-  await loadHomepageExams();
+  await bootstrapApplication();
 });
+
+async function bootstrapApplication() {
+  try {
+    const boot = await apiRequest("GET", "/api/bootstrap");
+    const cfg = boot.auth_config || {};
+    AuthConfig.google_enabled = Boolean(cfg.google_enabled && cfg.google_client_id);
+    AuthConfig.google_client_id = cfg.google_client_id || "";
+    if (AuthConfig.google_enabled && !AuthConfig.gsi_loaded) {
+      injectGoogleGsiScript();
+    }
+
+    if (boot.user) {
+      window.AppState.user = boot.user;
+    } else {
+      if (window.AppState.token) setAuthToken(null);
+      window.AppState.user = null;
+    }
+    updateNavForUser();
+
+    if (boot.public_data) {
+      applyHomepagePayload(boot.public_data);
+    } else {
+      await loadHomepageExams();
+    }
+  } catch {
+    await Promise.all([loadAuthConfig(), restoreSession(), loadHomepageExams()]);
+  }
+}
+
+function injectGoogleGsiScript() {
+  if (AuthConfig.gsi_loaded || document.getElementById("google-gsi-sdk")) return;
+  const s = document.createElement("script");
+  s.id = "google-gsi-sdk";
+  s.src = "https://accounts.google.com/gsi/client";
+  s.async = true;
+  s.defer = true;
+  s.onload = () => {
+    AuthConfig.gsi_loaded = true;
+    if (!document.getElementById("auth-modal").classList.contains("hidden") && AuthModalState.role === "gmail") {
+      mountGoogleSignInButton();
+    }
+  };
+  document.head.appendChild(s);
+}
 
 async function loadAuthConfig() {
   try {
@@ -25,31 +67,55 @@ async function loadAuthConfig() {
     AuthConfig.google_enabled = Boolean(cfg.google_enabled && cfg.google_client_id);
     AuthConfig.google_client_id = cfg.google_client_id || "";
     if (AuthConfig.google_enabled && !AuthConfig.gsi_loaded) {
-      const s = document.createElement("script");
-      s.src = "https://accounts.google.com/gsi/client";
-      s.async = true;
-      s.defer = true;
-      s.onload = () => {
-        AuthConfig.gsi_loaded = true;
-        if (!document.getElementById("auth-modal").classList.contains("hidden") && AuthModalState.role === "gmail") {
-          mountGoogleSignInButton();
-        }
-      };
-      document.head.appendChild(s);
+      injectGoogleGsiScript();
     }
   } catch {
     // Fallback to standard email/password auth
   }
 }
 
+function toggleMobileNav(forceState = null) {
+  const nav = document.getElementById("nav-links");
+  const btn = document.getElementById("nav-hamburger-btn");
+  if (!nav || !btn) return;
+  const open = forceState === null ? !nav.classList.contains("open") : Boolean(forceState);
+  nav.classList.toggle("open", open);
+  btn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+
 function bindGlobalEvents() {
+  document.getElementById("nav-hamburger-btn")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    toggleMobileNav();
+  });
+
+  document.addEventListener("click", (e) => {
+    const navbar = document.getElementById("main-navbar");
+    if (navbar && !navbar.contains(e.target)) {
+      toggleMobileNav(false);
+    }
+  });
+
+  document.getElementById("btn-open-help")?.addEventListener("click", () => {
+    toggleMobileNav(false);
+    openHelpModal();
+  });
+  document.getElementById("mobile-help-btn")?.addEventListener("click", () => {
+    toggleMobileNav(false);
+    openHelpModal();
+  });
+
   document.getElementById("nav-brand").addEventListener("click", (e) => {
     e.preventDefault();
+    toggleMobileNav(false);
     navigateTo("home");
   });
 
   document.querySelectorAll(".nav-link[data-nav]").forEach((btn) => {
-    btn.addEventListener("click", () => navigateTo(btn.dataset.nav));
+    btn.addEventListener("click", () => {
+      toggleMobileNav(false);
+      navigateTo(btn.dataset.nav);
+    });
   });
 
   document.getElementById("hero-explore-btn").addEventListener("click", () => {
@@ -155,8 +221,23 @@ function updateNavForUser() {
     if (heroSignupBtn) heroSignupBtn.classList.remove("hidden");
     if (heroPortalBtn) heroPortalBtn.classList.add("hidden");
     authArea.innerHTML = `
-      <button class="btn btn-ghost" onclick="openAuthModal('login', 'gmail')">Sign In</button>
-      <button class="btn btn-primary" onclick="openAuthModal('signup', 'gmail')">Sign Up</button>
+      <button class="btn btn-ghost btn-sm" onclick="openAuthModal('login', 'gmail')" title="Sign In" aria-label="Sign In">
+        <svg class="nav-icon-svg nav-mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+          <polyline points="10 17 15 12 10 7"></polyline>
+          <line x1="15" y1="12" x2="3" y2="12"></line>
+        </svg>
+        <span class="nav-btn-label">Sign In</span>
+      </button>
+      <button class="btn btn-primary btn-sm" onclick="openAuthModal('signup', 'gmail')" title="Sign Up" aria-label="Sign Up">
+        <svg class="nav-icon-svg nav-mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+          <circle cx="8.5" cy="7" r="4"></circle>
+          <line x1="20" y1="8" x2="20" y2="14"></line>
+          <line x1="23" y1="11" x2="17" y2="11"></line>
+        </svg>
+        <span class="nav-btn-label">Sign Up</span>
+      </button>
     `;
     return;
   }
@@ -168,7 +249,7 @@ function updateNavForUser() {
   }
 
   const roleLabel =
-    user.role === "admin" ? "Admin" : user.role === "student" ? `Student (${user.student_id})` : "Gmail User";
+    user.role === "admin" ? "Admin" : user.role === "student" ? `ID: ${user.student_id}` : "Gmail";
 
   if (user.role === "admin") {
     admBtn.classList.remove("hidden");
@@ -179,11 +260,18 @@ function updateNavForUser() {
   }
 
   authArea.innerHTML = `
-    <div class="user-chip">
+    <div class="user-chip" title="${escapeHtml(user.username)} (${escapeHtml(roleLabel)})">
       <span class="badge ${user.role === "admin" ? "badge-rose" : "badge-cyan"}">${escapeHtml(roleLabel)}</span>
       <span class="user-chip-name">${escapeHtml(user.username)}</span>
     </div>
-    <button class="btn btn-ghost btn-sm" onclick="logoutUser()">Logout</button>
+    <button class="btn btn-ghost btn-sm" onclick="logoutUser()" title="Logout" aria-label="Logout">
+      <svg class="nav-icon-svg nav-mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"></path>
+        <polyline points="16 17 21 12 16 7"></polyline>
+        <line x1="21" y1="12" x2="9" y2="12"></line>
+      </svg>
+      <span class="nav-btn-label">Logout</span>
+    </button>
   `;
 }
 
@@ -228,6 +316,31 @@ function navigateTo(viewName) {
   window.scrollTo({ top: 0, behavior: "smooth" });
 }
 
+function applyHomepagePayload(data) {
+  window.AppState.publicData = data;
+
+  document.getElementById("stat-live-exams").textContent = data.stats?.live_exams ?? 0;
+  document.getElementById("stat-total-questions").textContent = data.stats?.total_questions ?? 0;
+  document.getElementById("stat-total-attempts").textContent = data.stats?.total_attempts ?? 0;
+
+  const subSel = document.getElementById("home-filter-subject");
+  if (subSel && subSel.options.length <= 1) {
+    (data.subjects || []).forEach((s) => {
+      const opt = document.createElement("option");
+      opt.value = s;
+      opt.textContent = s;
+      subSel.appendChild(opt);
+    });
+  }
+
+  const listEl = document.getElementById("home-exam-list");
+  if (!data.exams?.length) {
+    listEl.innerHTML = `<div class="glass-card muted">No matching exams found.</div>`;
+    return;
+  }
+  listEl.innerHTML = data.exams.map((ex) => renderExamCardHtml(ex, false)).join("");
+}
+
 async function loadHomepageExams() {
   const search = (document.getElementById("home-search")?.value || "").trim();
   const subject = document.getElementById("home-filter-subject")?.value || "";
@@ -242,28 +355,7 @@ async function loadHomepageExams() {
 
   try {
     const data = await apiRequest("GET", `/api/public/exams?${params.toString()}`);
-    window.AppState.publicData = data;
-
-    document.getElementById("stat-live-exams").textContent = data.stats.live_exams ?? 0;
-    document.getElementById("stat-total-questions").textContent = data.stats.total_questions ?? 0;
-    document.getElementById("stat-total-attempts").textContent = data.stats.total_attempts ?? 0;
-
-    const subSel = document.getElementById("home-filter-subject");
-    if (subSel && subSel.options.length <= 1) {
-      (data.subjects || []).forEach((s) => {
-        const opt = document.createElement("option");
-        opt.value = s;
-        opt.textContent = s;
-        subSel.appendChild(opt);
-      });
-    }
-
-    const listEl = document.getElementById("home-exam-list");
-    if (!data.exams.length) {
-      listEl.innerHTML = `<div class="glass-card muted">No matching exams found.</div>`;
-      return;
-    }
-    listEl.innerHTML = data.exams.map((ex) => renderExamCardHtml(ex, false)).join("");
+    applyHomepagePayload(data);
   } catch (err) {
     document.getElementById("home-exam-list").innerHTML = `<div class="glass-card muted">${escapeHtml(err.message)}</div>`;
   }
@@ -442,10 +534,11 @@ function mountGoogleSignInButton() {
     client_id: AuthConfig.google_client_id,
     callback: handleGoogleCredentialResponse,
   });
+  const gsiWidth = Math.min(360, Math.max(220, (target.parentElement?.clientWidth || window.innerWidth - 64) - 4));
   window.google.accounts.id.renderButton(target, {
     theme: document.documentElement.getAttribute("data-theme") === "light" ? "outline" : "filled_black",
     size: "large",
-    width: 380,
+    width: gsiWidth,
     text: AuthModalState.mode === "signup" ? "signup_with" : "signin_with",
   });
 }
@@ -554,4 +647,184 @@ async function submitAdminLogin(e) {
   } catch (err) {
     showToast(err.message, "error");
   }
+}
+
+/* HELP MENU & ROLE-SPECIFIC USER GUIDES */
+function getUserGuideContent(guideRole = "student") {
+  const isAdmin = guideRole === "admin";
+  if (isAdmin) {
+    return {
+      title: "Open Book Exam — Administrator User Guide",
+      filenameBase: "open-book-exam-admin-guide",
+      html: `
+        <h4>1. Managing Subjects &amp; Student Categories</h4>
+        <ul>
+          <li><strong>Subject List:</strong> Open <em>Students &amp; Categories</em> to add or delete subjects. Exams categorized under a subject only appear in Live mode to students assigned that category (or <code>General</code> exams for everyone).</li>
+          <li><strong>Insert Students:</strong> Click <em>+ Insert Student</em> or <em>Bulk CSV Insert</em> to enter <strong>Student ID</strong>, Batch/Class, Section, Campus Type, and a <strong>Registration Key</strong> (auto-generated if blank). Students enter their own full name and password during Student Sign Up.</li>
+          <li><strong>Categorize, Block &amp; Reset:</strong> Use <em>Categorize</em> on any student row to update subject permissions or reset an activated password, or use <em>Block/Remove</em> as needed.</li>
+        </ul>
+        <h4>2. Creating Exams, Sections &amp; Questions</h4>
+        <ul>
+          <li><strong>Lifecycle Stages:</strong> Exams start in <strong>Unpublished</strong> (hidden), move to <strong>Live</strong> (fullscreen proctored &amp; ranked), and move to <strong>Attempted / Practice</strong> (unlimited unproctored practice without saving results or ranks).</li>
+          <li><strong>5 Section Types:</strong> Each section enforces one type: <code>single_choice</code>, <code>multi_choice</code> (with partial credit), <code>numerical</code> (with tolerance), <code>one_word</code>, or <code>true_false</code>, with custom marks, negative marks, and section/overall/unrestricted timing.</li>
+          <li><strong>Bilingual Questions:</strong> Add Secondary Language (e.g. Hindi) prompts, options, and solutions in single question modals or via Bulk Import.</li>
+        </ul>
+        <h4>3. Bulk Import &amp; Download Question Paper JSON</h4>
+        <ul>
+          <li><strong>Bulk Import Studio:</strong> Upload or paste structured <code>JSON</code>, <code>CSV</code>, or <code>TXT</code> payloads, click <em>Validate &amp; Preview</em>, then <em>Commit Import</em>.</li>
+          <li><strong>Download Question Paper (JSON):</strong> In <em>Exams &amp; Builder</em> or inside any Exam Builder page, click <strong>JSON &darr; / Download JSON</strong> to export the complete exam (sections, questions, answers, solutions, and bilingual text) in re-importable JSON format.</li>
+        </ul>
+        <h4>4. Attempt Limits, Live Monitor &amp; Proctoring</h4>
+        <ul>
+          <li><strong>Attempt Limits:</strong> Default live limit is <strong>1</strong>. Click <em>Limits</em> on any exam to adjust globally or override for selected students.</li>
+          <li><strong>Live Test Monitor:</strong> View active live candidates with remaining overall &amp; sectional timers, attempted, marked for review, and unattempted counts in real time.</li>
+          <li><strong>Proctoring Monitor:</strong> Review frozen tests (tab-switch / minimize / fullscreen exit violations) and click <strong>Resume Test</strong> (restores exact time &amp; answers in fullscreen) or <strong>Finish &amp; Submit</strong>.</li>
+        </ul>
+        <h4>5. Cohort Analytics &amp; Concise Student Breakdown</h4>
+        <ul>
+          <li><strong>Option Response Matrix:</strong> Inspect row-by-row question wording and percentage response bars (green border = correct option, red border = other options).</li>
+          <li><strong>Student Ranking &amp; Concise View:</strong> Filter attempts by category/class/campus, export CSV, and click any student row for a concise row-by-row answer &amp; time breakdown.</li>
+        </ul>
+      `,
+    };
+  }
+
+  return {
+    title: "Open Book Exam — Student & Candidate User Guide",
+    filenameBase: "open-book-exam-student-guide",
+    html: `
+      <h4>1. Signing In &amp; Account Activation</h4>
+      <ul>
+        <li><strong>Gmail / Google Users:</strong> Sign up or sign in with Google Sign-In or Gmail + Password.</li>
+        <li><strong>Institutional Students:</strong> Open <em>Sign Up &rarr; Student ID</em>, enter the <strong>Student ID</strong> and <strong>Registration Key</strong> given by your Administrator, type your Full Name, and create your password. Afterwards use <em>Sign In &rarr; Student ID</em>.</li>
+      </ul>
+      <h4>2. Portal Tabs (Live, Practice &amp; Results)</h4>
+      <ul>
+        <li><strong>My Live Tests:</strong> Proctored exams assigned to <code>General</code> or your subject category. Live tests follow configured attempt limits (usually 1) and record official marks &amp; ranks.</li>
+        <li><strong>Practice &amp; Attempted:</strong> Attempt turned-over or non-assigned tests unlimited times with no proctoring and no impact on saved ranks/database.</li>
+        <li><strong>My Results:</strong> View marks, percentage, and official rank for every live exam attempted. Click any row to inspect the <strong>Top 5 Leaderboard</strong>, question-by-question answers, solutions, and time analytics.</li>
+      </ul>
+      <h4>3. Taking an Exam &amp; Bilingual Switch</h4>
+      <ul>
+        <li><strong>Question Navigator:</strong> Track progress by color — <span style="color:#34d399">Green</span> (Answered), <span style="color:#fbbf24">Amber</span> (Marked for Review), and <span style="color:#22d3ee">Cyan</span> (Current Question).</li>
+        <li><strong>Bilingual Toggle:</strong> Whenever a question includes a secondary language (e.g. Hindi), an <strong>English / Hindi</strong> switch appears in the question header so you can switch languages anytime.</li>
+        <li><strong>Mobile View:</strong> Tap the <strong>Navigator</strong> button inside the test runner to show or collapse the question palette on smaller screens.</li>
+      </ul>
+      <h4>4. Proctoring &amp; Fullscreen Rules (Live Tests)</h4>
+      <ul>
+        <li>Live tests start in fullscreen mode. Switching browser tabs, opening other apps, or exiting fullscreen triggers a <strong>15-second warning</strong> on the first brief switch (&le; 15s).</li>
+        <li>Exceeding 15 seconds or repeating a violation freezes the exam screen and notifies the Administrator, who can either <strong>Resume</strong> your exam (preserving remaining time &amp; responses) or <strong>Finish</strong> it immediately. If remaining time expires while frozen, the test auto-submits automatically.</li>
+      </ul>
+    `,
+  };
+}
+
+function openHelpModal(requestedRole = null) {
+  const defaultRole = window.AppState.user?.role === "admin" ? "admin" : "student";
+  const activeRole = requestedRole || defaultRole;
+  const guide = getUserGuideContent(activeRole);
+  const canSwitch = window.AppState.user?.role === "admin";
+
+  openGenericModal(`
+    <div style="margin-bottom:14px;">
+      <span class="eyebrow">SUPPORT &amp; DOCUMENTATION</span>
+      <h3 style="margin:4px 0 0">Help Center &amp; User Guide</h3>
+    </div>
+
+    <div class="help-contact-box">
+      <div>
+        <div class="eyebrow" style="margin-bottom:2px;">CONTACT US</div>
+        <strong>Vaibhav Yadav</strong>
+        <div class="muted" style="font-size:0.86rem">
+          Email: <a href="mailto:vaibhavrao4808@gmail.com" style="color:var(--cyan); text-decoration:none; font-weight:600;">vaibhavrao4808@gmail.com</a>
+        </div>
+      </div>
+      <a class="btn btn-outline btn-sm" href="mailto:vaibhavrao4808@gmail.com?subject=Open%20Book%20Exam%20Support">Email Support</a>
+    </div>
+
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+      <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
+        <strong style="font-size:0.95rem;">${escapeHtml(guide.title)}</strong>
+        ${
+          canSwitch
+            ? `<div class="lang-switch">
+                <button type="button" class="lang-btn ${activeRole === "admin" ? "active" : ""}" onclick="openHelpModal('admin')">Admin Guide</button>
+                <button type="button" class="lang-btn ${activeRole === "student" ? "active" : ""}" onclick="openHelpModal('student')">Student Guide</button>
+              </div>`
+            : ""
+        }
+      </div>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-primary btn-sm" type="button" onclick="downloadUserGuide('html', '${activeRole}')">Download HTML Guide</button>
+        <button class="btn btn-outline btn-sm" type="button" onclick="downloadUserGuide('txt', '${activeRole}')">Download Text (.txt)</button>
+      </div>
+    </div>
+
+    <div class="help-guide-html" id="help-guide-html-view">
+      ${guide.html}
+    </div>
+  `);
+}
+
+function downloadUserGuide(format = "html", guideRole = "student") {
+  const guide = getUserGuideContent(guideRole);
+  let content = "";
+  let mime = "text/html;charset=utf-8";
+  let ext = "html";
+
+  if (format === "txt") {
+    const tmp = document.createElement("div");
+    tmp.innerHTML = guide.html;
+    const lines = [
+      guide.title,
+      "=".repeat(guide.title.length),
+      "Contact: Vaibhav Yadav <vaibhavrao4808@gmail.com>",
+      "",
+    ];
+    tmp.querySelectorAll("h4, li").forEach((el) => {
+      if (el.tagName === "H4") {
+        lines.push("", el.textContent.trim(), "-".repeat(el.textContent.trim().length));
+      } else {
+        lines.push(`* ${el.textContent.trim().replace(/\s+/g, " ")}`);
+      }
+    });
+    content = lines.join("\n") + "\n";
+    mime = "text/plain;charset=utf-8";
+    ext = "txt";
+  } else {
+    content = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(guide.title)}</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 820px; margin: 32px auto; padding: 0 20px; line-height: 1.65; color: #0f172a; background: #f8fafc; }
+    .card { background: #ffffff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 24px; box-shadow: 0 8px 24px rgba(15,23,42,0.06); }
+    h1 { margin-top: 0; font-size: 1.5rem; color: #0e7490; }
+    h4 { margin: 20px 0 6px; color: #0f172a; font-size: 1.05rem; border-bottom: 1px solid #e2e8f0; padding-bottom: 4px; }
+    .contact { background: #ecfeff; border: 1px solid #a5f3fc; border-radius: 8px; padding: 12px 16px; margin-bottom: 18px; }
+    code { background: #f1f5f9; padding: 2px 6px; border-radius: 4px; font-size: 0.9em; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${escapeHtml(guide.title)}</h1>
+    <div class="contact">
+      <strong>Contact Us:</strong> Vaibhav Yadav &bull; <a href="mailto:vaibhavrao4808@gmail.com">vaibhavrao4808@gmail.com</a>
+    </div>
+    ${guide.html}
+  </div>
+</body>
+</html>`;
+  }
+
+  const blob = new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${guide.filenameBase}.${ext}`;
+  a.click();
+  URL.revokeObjectURL(url);
+  showToast(`Downloaded ${guide.filenameBase}.${ext}`, "success");
 }

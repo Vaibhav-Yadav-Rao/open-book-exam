@@ -65,6 +65,11 @@ def init_db(db_path: str | None = None) -> None:
                 expires_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS revoked_tokens (
+                jti TEXT PRIMARY KEY,
+                expires_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS exams (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
@@ -169,6 +174,14 @@ def init_db(db_path: str | None = None) -> None:
                 marks_awarded REAL NOT NULL DEFAULT 0,
                 UNIQUE(attempt_id, question_id)
             );
+
+            CREATE INDEX IF NOT EXISTS idx_exams_status ON exams(status);
+            CREATE INDEX IF NOT EXISTS idx_sections_exam_id ON sections(exam_id);
+            CREATE INDEX IF NOT EXISTS idx_questions_exam_id ON questions(exam_id);
+            CREATE INDEX IF NOT EXISTS idx_questions_section_id ON questions(section_id);
+            CREATE INDEX IF NOT EXISTS idx_attempts_exam_user_status ON attempts(exam_id, user_id, status);
+            CREATE INDEX IF NOT EXISTS idx_attempt_answers_attempt_id ON attempt_answers(attempt_id);
+            CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
             """
         )
         conn.commit()

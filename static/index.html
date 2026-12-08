@@ -3,8 +3,14 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#050814" />
   <title>Open Book Exam || Futuristic Objective Assessment Platform</title>
-  <link rel="stylesheet" href="/css/styles.css" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="icon" type="image/png" sizes="192x192" href="/favicon.png" />
+  <link rel="shortcut icon" href="/favicon.ico" />
+  <link rel="apple-touch-icon" href="/favicon.png" />
+  <link rel="manifest" href="/manifest.json" />
+  <link rel="stylesheet" href="/css/styles.css?v=3" />
 </head>
 <body>
   <div class="bg-grid"></div>
@@ -14,32 +20,72 @@
   <!-- Top Navigation -->
   <header class="navbar" id="main-navbar">
     <div class="nav-inner">
-      <a href="#home" class="brand" id="nav-brand">
-        <div class="brand-orb">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-            <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
-            <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+      <div class="nav-left-cluster">
+        <button class="icon-btn nav-hamburger" id="nav-hamburger-btn" type="button" aria-label="Toggle navigation menu" aria-expanded="false" title="Menu">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <line x1="3" y1="6" x2="21" y2="6"></line>
+            <line x1="3" y1="12" x2="21" y2="12"></line>
+            <line x1="3" y1="18" x2="21" y2="18"></line>
           </svg>
-        </div>
-        <div>
-          <span class="brand-name">Open Book <span>Exam</span></span>
-          <span class="brand-sub">QUANTUM ASSESSMENT ENGINE</span>
-        </div>
-      </a>
+        </button>
+
+        <a href="#home" class="brand" id="nav-brand">
+          <div class="brand-orb">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"></path>
+              <path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"></path>
+            </svg>
+          </div>
+          <div class="brand-text">
+            <span class="brand-name">Open Book <span>Exam</span></span>
+            <span class="brand-sub">QUANTUM ASSESSMENT ENGINE</span>
+          </div>
+        </a>
+      </div>
 
       <nav class="nav-links" id="nav-links">
         <button class="nav-link active" data-nav="home">Overview &amp; Exams</button>
         <button class="nav-link hidden" data-nav="student-dashboard" id="nav-student-btn">My Quizzes &amp; Results</button>
         <button class="nav-link hidden" data-nav="admin" id="nav-admin-btn">Admin Console</button>
+        <button class="nav-link nav-mobile-only" id="mobile-help-btn" type="button">Help &amp; User Guide</button>
       </nav>
 
       <div class="nav-right-cluster">
-        <button class="btn btn-ghost btn-sm theme-toggle-btn" id="theme-toggle-btn" type="button" title="Switch Dark / Light Mode">
-          <span id="theme-toggle-label">Light Mode</span>
+        <button class="btn btn-ghost btn-sm nav-help-btn" id="btn-open-help" type="button" title="Help &amp; User Guide" aria-label="Help and User Guide">
+          <svg class="nav-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"></circle>
+            <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path>
+            <line x1="12" y1="17" x2="12.01" y2="17"></line>
+          </svg>
+          <span class="nav-btn-label">Help</span>
         </button>
+
+        <button class="btn btn-ghost btn-sm theme-toggle-btn" id="theme-toggle-btn" type="button" title="Switch Dark / Light Mode" aria-label="Switch Dark or Light Mode">
+          <svg class="nav-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"></circle>
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+          </svg>
+          <span class="nav-btn-label" id="theme-toggle-label">Light Mode</span>
+        </button>
+
         <div class="nav-actions" id="nav-auth-area">
-          <button class="btn btn-ghost" id="btn-open-login">Sign In</button>
-          <button class="btn btn-primary" id="btn-open-signup">Get Started</button>
+          <button class="btn btn-ghost btn-sm" id="btn-open-login" title="Sign In">
+            <svg class="nav-icon-svg nav-mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4"></path>
+              <polyline points="10 17 15 12 10 7"></polyline>
+              <line x1="15" y1="12" x2="3" y2="12"></line>
+            </svg>
+            <span class="nav-btn-label">Sign In</span>
+          </button>
+          <button class="btn btn-primary btn-sm" id="btn-open-signup" title="Sign Up">
+            <svg class="nav-icon-svg nav-mobile-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"></path>
+              <circle cx="8.5" cy="7" r="4"></circle>
+              <line x1="20" y1="8" x2="20" y2="14"></line>
+              <line x1="23" y1="11" x2="17" y2="11"></line>
+            </svg>
+            <span class="nav-btn-label">Sign Up</span>
+          </button>
         </div>
       </div>
     </div>
@@ -301,9 +347,9 @@
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/js/api.js"></script>
-  <script src="/js/student.js"></script>
-  <script src="/js/admin.js"></script>
-  <script src="/js/app.js"></script>
+  <script src="/js/api.js?v=2"></script>
+  <script src="/js/student.js?v=2"></script>
+  <script src="/js/admin.js?v=2"></script>
+  <script src="/js/app.js?v=3"></script>
 </body>
 </html>

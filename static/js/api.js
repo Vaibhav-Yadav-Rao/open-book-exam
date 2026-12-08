@@ -44,7 +44,23 @@ async function apiRequest(method, path, body = null) {
   if (body !== null && method !== "GET" && method !== "DELETE") {
     opts.body = JSON.stringify(body);
   }
-  const res = await fetch(path, opts);
+
+  let res;
+  try {
+    res = await fetch(path, opts);
+    if (method === "GET" && res.status >= 502 && res.status <= 504) {
+      await new Promise((r) => setTimeout(r, 250));
+      res = await fetch(path, opts);
+    }
+  } catch (netErr) {
+    if (method === "GET") {
+      await new Promise((r) => setTimeout(r, 250));
+      res = await fetch(path, opts);
+    } else {
+      throw netErr;
+    }
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new Error(data.error || `Request failed (${res.status})`);

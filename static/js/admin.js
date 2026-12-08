@@ -71,12 +71,15 @@ function stopAdminProctorPolling() {
 
 function startAdminProctorPolling() {
   if (AdminState.proctorPollTimer) return;
-  refreshAdminBadges();
+  if (AdminState.activeTab !== "proctoring" && AdminState.activeTab !== "live-candidates") {
+    refreshAdminBadges();
+  }
   AdminState.proctorPollTimer = setInterval(async () => {
     if (window.AppState.activeView !== "admin" || window.AppState.user?.role !== "admin") {
       stopAdminProctorPolling();
       return;
     }
+    if (document.hidden) return;
     if (AdminState.activeTab === "proctoring") {
       await renderAdminProctoring(true);
     } else if (AdminState.activeTab === "live-candidates") {
@@ -84,31 +87,28 @@ function startAdminProctorPolling() {
     } else {
       await refreshAdminBadges();
     }
-  }, 4000);
+  }, 6000);
 }
 
 async function refreshAdminBadges() {
   try {
-    const [pData, lData] = await Promise.all([
-      apiRequest("GET", "/api/admin/proctoring"),
-      apiRequest("GET", "/api/admin/live-candidates"),
-    ]);
+    const counts = await apiRequest("GET", "/api/admin/badges");
     const pBtn = document.getElementById("admin-proctor-tab-btn");
     if (pBtn) {
-      const cnt = (pData.frozen || []).length;
+      const cnt = counts.frozen_count || 0;
       pBtn.innerHTML = cnt > 0
         ? `Proctoring Monitor <span class="badge badge-rose">${cnt} Frozen</span>`
         : "Proctoring Monitor";
     }
     const lBtn = document.getElementById("admin-live-tab-btn");
     if (lBtn) {
-      const lCnt = (lData.candidates || []).length;
+      const lCnt = counts.live_candidates_count || 0;
       lBtn.innerHTML = lCnt > 0
         ? `Live Test Monitor <span class="badge badge-emerald">${lCnt} Active</span>`
         : "Live Test Monitor";
     }
   } catch {
-    // Ignore
+    // Ignore silent background badge errors
   }
 }
 
@@ -119,13 +119,27 @@ async function loadAdminDashboard(tab = null) {
   });
   startAdminProctorPolling();
 
-  if (AdminState.activeTab === "overview") await renderAdminOverview();
-  else if (AdminState.activeTab === "exams") await renderAdminExams();
-  else if (AdminState.activeTab === "import") await renderAdminImport();
-  else if (AdminState.activeTab === "students") await renderAdminStudents();
-  else if (AdminState.activeTab === "live-candidates") await renderAdminLiveCandidates();
-  else if (AdminState.activeTab === "analytics") await renderAdminAnalytics();
-  else if (AdminState.activeTab === "proctoring") await renderAdminProctoring();
+  try {
+    if (AdminState.activeTab === "overview") await renderAdminOverview();
+    else if (AdminState.activeTab === "exams") await renderAdminExams();
+    else if (AdminState.activeTab === "import") await renderAdminImport();
+    else if (AdminState.activeTab === "students") await renderAdminStudents();
+    else if (AdminState.activeTab === "live-candidates") await renderAdminLiveCandidates();
+    else if (AdminState.activeTab === "analytics") await renderAdminAnalytics();
+    else if (AdminState.activeTab === "proctoring") await renderAdminProctoring();
+  } catch (err) {
+    showToast(err.message || "Failed to load admin view.", "error");
+    const box = document.getElementById("admin-content");
+    if (box) {
+      box.innerHTML = `
+        <div class="glass-card" style="border-color:rgba(244,63,94,0.45)">
+          <h3 style="margin:0 0 8px; color:var(--rose)">Unable to Load Section</h3>
+          <p class="muted" style="margin:0 0 14px">${escapeHtml(err.message || "Request failed.")}</p>
+          <button class="btn btn-outline btn-sm" type="button" onclick="loadAdminDashboard('${escapeHtml(AdminState.activeTab)}')">Retry</button>
+        </div>
+      `;
+    }
+  }
 }
 
 async function renderAdminOverview() {
@@ -243,6 +257,7 @@ async function renderAdminExams() {
           <td>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn btn-outline btn-sm" onclick="openExamBuilder(${ex.id})">Builder / Edit</button>
+              <button class="btn btn-ghost btn-sm" onclick="downloadExamJson(${ex.id})" title="Download Question Paper as JSON">JSON &darr;</button>
               <button class="btn btn-ghost btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Limits</button>
               ${
                 ex.status !== "live"
@@ -444,6 +459,24 @@ async function openExamBuilder(examId) {
   await renderAdminExams();
 }
 
+async function downloadExamJson(examId) {
+  try {
+    const payload = await apiRequest("GET", `/api/admin/exams/${examId}/export`);
+    const title = payload?.exam?.title || `exam_${examId}`;
+    const slug = title.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || `exam_${examId}`;
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded ${slug}.json`, "success");
+  } catch (err) {
+    showToast(err.message || "Unable to export exam JSON.", "error");
+  }
+}
+
 function renderAdminExamBuilder(ex) {
   const sectionsHtml = (ex.sections || [])
     .map(
@@ -511,6 +544,7 @@ function renderAdminExamBuilder(ex) {
     <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <button class="btn btn-ghost btn-sm" onclick="AdminState.editingExamId=null; renderAdminExams();">&larr; Back to All Exams</button>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-outline btn-sm" onclick="downloadExamJson(${ex.id})">Download JSON</button>
         <button class="btn btn-outline btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Attempt Limits (${ex.max_attempts === 0 ? "∞" : ex.max_attempts})</button>
         ${
           ex.status !== "live"

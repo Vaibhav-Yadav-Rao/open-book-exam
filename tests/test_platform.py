@@ -912,6 +912,93 @@ ANSWER: A
         st_trav, _, _ = invoke_handler("GET", "/server?__v_path=/../.env")
         self.assertEqual(st_trav, 404)
 
+    def test_12_stateless_admin_tokens_bootstrap_export_and_ui(self):
+        import gzip as py_gzip
+
+        # 1. Admin login produces cross-instance signed HMAC token (survives empty sessions table)
+        st_adm, adm_res = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm_res["token"]
+        self.assertTrue(adm_tok.startswith("obe1."))
+
+        conn = database.get_connection()
+        try:
+            conn.execute("DELETE FROM sessions WHERE token = ?", (adm_tok,))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_badges, badges = self.api("GET", "/api/admin/badges", token=adm_tok)
+        self.assertEqual(st_badges, 200)
+        self.assertIn("frozen_count", badges)
+        self.assertIn("live_candidates_count", badges)
+
+        # Logout revokes signed token via revoked_tokens table
+        st_out, _ = self.api("POST", "/api/auth/logout", {}, token=adm_tok)
+        self.assertEqual(st_out, 200)
+        st_denied, _ = self.api("GET", "/api/admin/badges", token=adm_tok)
+        self.assertEqual(st_denied, 403)
+
+        # 2. Fresh admin login + single-call /api/bootstrap
+        st_adm2, adm_res2 = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm2, 200)
+        adm_tok = adm_res2["token"]
+        st_boot, boot = self.api("GET", "/api/bootstrap", token=adm_tok)
+        self.assertEqual(st_boot, 200)
+        self.assertEqual(boot["user"]["role"], "admin")
+        self.assertIn("auth_config", boot)
+        self.assertGreaterEqual(len(boot["public_data"]["exams"]), 1)
+
+        # 3. Export question paper in re-importable JSON format
+        ex_id = boot["public_data"]["exams"][0]["id"]
+        st_exp, exp_body, exp_hdrs = invoke_handler("GET", f"/api/admin/exams/{ex_id}/export", token=adm_tok)
+        self.assertEqual(st_exp, 200)
+        self.assertIn("Content-Disposition: attachment;", exp_hdrs)
+        parsed = parsers.parse_json_payload(json.dumps(exp_body))
+        self.assertEqual(parsed["exam"]["title"], exp_body["exam"]["title"])
+        self.assertGreaterEqual(len(parsed["sections"]), 1)
+
+        # 4. Gzip compression works when Accept-Encoding: gzip is present
+        gz_req = (
+            "GET /api/bootstrap HTTP/1.1\r\n"
+            "Host: 127.0.0.1:8080\r\n"
+            "Accept-Encoding: gzip\r\n\r\n"
+        ).encode("utf-8")
+        sock = _MockSocket(gz_req)
+        server.handler(sock, ("127.0.0.1", 0), None)
+        raw_resp = sock._wfile.getvalue()
+        hdr_bytes, body_bytes = raw_resp.split(b"\r\n\r\n", 1)
+        self.assertIn(b"Content-Encoding: gzip", hdr_bytes)
+        boot_gz = json.loads(py_gzip.decompress(body_bytes).decode("utf-8"))
+        self.assertIn("public_data", boot_gz)
+
+        # 5. UI HTML & JS include mobile hamburger, Help modal contact, and JSON export trigger
+        st_html, html_body, _ = invoke_handler("GET", "/")
+        self.assertEqual(st_html, 200)
+        self.assertIn("nav-hamburger-btn", html_body)
+        self.assertIn("btn-open-help", html_body)
+
+        st_js, js_body, _ = invoke_handler("GET", "/js/app.js")
+        self.assertEqual(st_js, 200)
+        self.assertIn("Vaibhav Yadav", js_body)
+        self.assertIn("vaibhavrao4808@gmail.com", js_body)
+        self.assertIn("downloadUserGuide", js_body)
+
+        st_adm_js, adm_js_body, _ = invoke_handler("GET", "/js/admin.js")
+        self.assertEqual(st_adm_js, 200)
+        self.assertIn("downloadExamJson", adm_js_body)
+
+        # 6. Webapp icons & manifest served with proper status & MIME types
+        for icon_path, expected_mime in [
+            ("/favicon.svg", "image/svg+xml"),
+            ("/favicon.png", "image/png"),
+            ("/favicon.ico", "image/x-icon"),
+            ("/manifest.json", "application/manifest+json"),
+        ]:
+            st_ic, _, hdr_ic = invoke_handler("GET", icon_path)
+            self.assertEqual(st_ic, 200, f"{icon_path} should return 200")
+            self.assertIn(expected_mime, hdr_ic, f"{icon_path} Content-Type mismatch")
+
 
 if __name__ == "__main__":
     unittest.main()

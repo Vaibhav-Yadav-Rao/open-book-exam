@@ -839,6 +839,7 @@ async function startPracticeAttempt(examId) {
       proctorWarnings: 0,
       frozen: false,
       submitting: false,
+      mobilePaletteOpen: false,
     };
 
     navigateTo("exam-runner");
@@ -888,6 +889,7 @@ async function startExamAttempt(examId, forceNew = false) {
       proctorWarnings: data.proctor_warnings || 0,
       frozen: Boolean(data.is_frozen),
       submitting: false,
+      mobilePaletteOpen: false,
     };
 
     // If resuming a per_section timed exam, skip already-expired sections
@@ -1043,6 +1045,15 @@ function switchRunnerLanguage(lang) {
   renderExamRunner();
 }
 
+function toggleMobilePalette() {
+  if (!ExamSession) return;
+  ExamSession.mobilePaletteOpen = !ExamSession.mobilePaletteOpen;
+  const panel = document.getElementById("runner-palette-panel");
+  if (panel) {
+    panel.classList.toggle("mobile-collapsed", !ExamSession.mobilePaletteOpen);
+  }
+}
+
 function renderExamRunner() {
   if (!ExamSession) return;
   const exam = ExamSession.exam;
@@ -1150,6 +1161,12 @@ function renderExamRunner() {
     ? `<span class="badge badge-rose" id="runner-proctor-badge">Proctor Warning: ${pw}/1 (Final)</span>`
     : `<span class="badge badge-emerald" id="runner-proctor-badge">Proctoring Active</span>`;
 
+  const answeredInSec = sec.questions.filter((sq) => {
+    const a = ExamSession.answers[String(sq.id)];
+    return a !== undefined && a !== null && a !== "" && !(Array.isArray(a) && a.length === 0);
+  }).length;
+  const paletteCollapsedCls = ExamSession.mobilePaletteOpen ? "" : "mobile-collapsed";
+
   document.getElementById("exam-runner-content").innerHTML = `
     <div class="runner-topbar">
       <div>
@@ -1159,7 +1176,10 @@ function renderExamRunner() {
       <div class="timer-box">
         <div class="timer-pill" id="runner-sec-timer">--:--</div>
         <div class="timer-pill" id="runner-main-timer">--:--</div>
-        <button class="btn btn-primary" onclick="confirmAndSubmitExam()">Submit Exam</button>
+        <button class="btn btn-outline btn-sm mobile-palette-toggle" type="button" onclick="toggleMobilePalette()">
+          Palette (${answeredInSec}/${sec.questions.length})
+        </button>
+        <button class="btn btn-primary btn-sm" onclick="confirmAndSubmitExam()">Submit Exam</button>
       </div>
     </div>
 
@@ -1212,8 +1232,11 @@ function renderExamRunner() {
         </div>
       </div>
 
-      <div class="glass-card">
-        <h3 style="margin:0 0 4px; font-size:1rem">${escapeHtml(sec.title)}</h3>
+      <div class="glass-card runner-palette-panel ${paletteCollapsedCls}" id="runner-palette-panel">
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; margin-bottom:4px;">
+          <h3 style="margin:0; font-size:1rem">${escapeHtml(sec.title)}</h3>
+          <button class="btn btn-ghost btn-sm mobile-palette-toggle" type="button" onclick="toggleMobilePalette()">Hide</button>
+        </div>
         <p class="muted" style="font-size:0.78rem; margin:0 0 10px">${escapeHtml(sec.description || "Question Navigator")}</p>
         <div class="palette-grid">${paletteHtml}</div>
         <div style="display:flex; flex-direction:column; gap:6px; font-size:0.78rem; color:var(--text-secondary); margin-top:12px;">

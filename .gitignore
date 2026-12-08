@@ -9,6 +9,7 @@ ADMIN_CREDENTIALS.txt
 
 # Python caches
 __pycache__/
+.vscode/
 *.py[cod]
 .pytest_cache/
 .venv/

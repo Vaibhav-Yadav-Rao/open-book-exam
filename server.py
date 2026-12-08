@@ -1,6 +1,7 @@
 """Threaded HTTP REST API and static frontend server for Open Book Exam."""
 
 import csv
+import gzip
 import hmac
 import io
 import json
@@ -67,6 +68,9 @@ from parsers import (
 
 STATIC_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static"))
 SAMPLE_DIR = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_formats"))
+mimetypes.add_type("image/svg+xml", ".svg")
+mimetypes.add_type("image/x-icon", ".ico")
+mimetypes.add_type("application/manifest+json", ".json")
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MB hard cap against memory DoS
 
 
@@ -121,7 +125,11 @@ def _ensure_db_ready() -> None:
         init_db(db_path)
         conn = get_connection(db_path)
         try:
-            recalculate_all_submitted_attempts(conn)
+            has_submitted = conn.execute(
+                "SELECT 1 FROM attempts WHERE status = 'submitted' LIMIT 1"
+            ).fetchone()
+            if has_submitted:
+                recalculate_all_submitted_attempts(conn)
         finally:
             conn.close()
         _INITIALIZED_DB_PATHS.add(db_path)
@@ -154,7 +162,22 @@ def _apply_security_headers(handler: BaseHTTPRequestHandler) -> None:
         handler.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 
 
-def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) -> None:
+def _maybe_gzip_payload(handler: BaseHTTPRequestHandler, data: bytes) -> tuple[bytes, bool]:
+    if len(data) < 512:
+        return data, False
+    accept_enc = str(handler.headers.get("Accept-Encoding") or "").lower()
+    if "gzip" not in accept_enc:
+        return data, False
+    try:
+        compressed = gzip.compress(data, compresslevel=5)
+        if len(compressed) < len(data):
+            return compressed, True
+    except Exception:
+        pass
+    return data, False
+
+
+def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict, extra_headers: dict | None = None) -> None:
     if getattr(handler, "_track_auth_rate", False):
         ip = getattr(handler, "_client_ip", "unknown")
         if status in (401, 403, 404):
@@ -162,17 +185,25 @@ def _json_response(handler: BaseHTTPRequestHandler, status: int, payload: dict) 
         elif status in (200, 201):
             _AUTH_LIMITER.reset(ip)
 
-    body = json.dumps(payload).encode("utf-8")
+    raw_body = json.dumps(payload).encode("utf-8")
+    body, is_gz = _maybe_gzip_payload(handler, raw_body)
     handler.send_response(status)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
+    if is_gz:
+        handler.send_header("Content-Encoding", "gzip")
     handler.send_header("Cache-Control", "no-store")
     allowed_origin = config.get_allowed_cors_origin()
     if allowed_origin and handler.headers.get("Origin") == allowed_origin:
         handler.send_header("Access-Control-Allow-Origin", allowed_origin)
-        handler.send_header("Vary", "Origin")
+        handler.send_header("Vary", "Origin, Accept-Encoding" if is_gz else "Origin")
+    elif is_gz:
+        handler.send_header("Vary", "Accept-Encoding")
     if status == 429:
         handler.send_header("Retry-After", "60")
+    if extra_headers:
+        for hk, hv in extra_headers.items():
+            handler.send_header(hk, hv)
     _apply_security_headers(handler)
     handler.end_headers()
     handler.wfile.write(body)
@@ -266,7 +297,6 @@ class handler(BaseHTTPRequestHandler):
         self._handle_api("DELETE", path, query)
 
     def _serve_static(self, path: str) -> None:
-        _ensure_db_ready()
         clean_parts = [p for p in path.split("/") if p]
         if any(p in ("..", ".") or p.startswith(".") for p in clean_parts):
             _json_response(self, 404, {"error": "Not found"})
@@ -281,11 +311,15 @@ class handler(BaseHTTPRequestHandler):
                 _json_response(self, 404, {"error": "Sample file not found"})
                 return
             with open(full_sample, "rb") as f:
-                data = f.read()
+                raw_data = f.read()
+            data, is_gz = _maybe_gzip_payload(self, raw_data)
             ctype = mimetypes.guess_type(full_sample)[0] or "text/plain; charset=utf-8"
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
+            if is_gz:
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Vary", "Accept-Encoding")
             self.send_header("Content-Disposition", f'attachment; filename="{sample_name}"')
             _apply_security_headers(self)
             self.end_headers()
@@ -303,7 +337,8 @@ class handler(BaseHTTPRequestHandler):
                 return
 
         with open(target, "rb") as f:
-            data = f.read()
+            raw_data = f.read()
+        data, is_gz = _maybe_gzip_payload(self, raw_data)
         ctype = mimetypes.guess_type(target)[0] or "application/octet-stream"
         if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
             ctype = f"{ctype}; charset=utf-8"
@@ -311,7 +346,11 @@ class handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-cache")
+        if is_gz:
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Vary", "Accept-Encoding")
+        cache_ctl = "public, max-age=300" if (rel_path.startswith("css/") or rel_path.startswith("js/")) else "no-cache"
+        self.send_header("Cache-Control", cache_ctl)
         _apply_security_headers(self)
         self.end_headers()
         self.wfile.write(data)
@@ -355,6 +394,17 @@ class handler(BaseHTTPRequestHandler):
             if method == "GET" and path == "/api/auth/config":
                 cid = config.get_google_client_id()
                 return _json_response(self, 200, {"google_enabled": bool(cid), "google_client_id": cid})
+            if method == "GET" and path == "/api/bootstrap":
+                cid = config.get_google_client_id()
+                return _json_response(
+                    self,
+                    200,
+                    {
+                        "auth_config": {"google_enabled": bool(cid), "google_client_id": cid},
+                        "user": user,
+                        "public_data": self._build_public_exams_payload(conn, query, user),
+                    },
+                )
 
             # --- AUTH ROUTES ---
             if method == "POST" and path == "/api/auth/google":
@@ -719,7 +769,7 @@ class handler(BaseHTTPRequestHandler):
         _json_response(self, 200, {"token": token, "user": serialize_user(row)})
 
     # --- PUBLIC / STUDENT HANDLERS ---
-    def _public_exams(self, conn, query: dict, user: dict | None) -> None:
+    def _build_public_exams_payload(self, conn, query: dict, user: dict | None) -> dict:
         clauses = ["e.status IN ('live', 'over')"]
         params = []
 
@@ -751,11 +801,111 @@ class handler(BaseHTTPRequestHandler):
             params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
 
         where_sql = " AND ".join(clauses)
-        rows = conn.execute(f"SELECT e.* FROM exams e WHERE {where_sql} ORDER BY CASE e.status WHEN 'live' THEN 0 ELSE 1 END, e.id DESC", params).fetchall()
+        rows = conn.execute(
+            f"SELECT e.* FROM exams e WHERE {where_sql} ORDER BY CASE e.status WHEN 'live' THEN 0 ELSE 1 END, e.id DESC",
+            params,
+        ).fetchall()
+
+        exam_ids = [r["id"] for r in rows]
+        sections_by_exam: dict[int, list[dict]] = {}
+        attempt_cnt_map: dict[int, int] = {}
+        bilingual_map: dict[int, bool] = {}
+        user_best_map: dict[int, dict] = {}
+
+        if exam_ids:
+            placeholders = ",".join("?" for _ in exam_ids)
+            sec_rows = conn.execute(
+                f"""
+                SELECT s.*,
+                       COUNT(q.id) AS q_cnt,
+                       COALESCE(SUM(COALESCE(q.marks, s.marks_per_question)), 0) AS sec_max_marks,
+                       SUM(CASE WHEN COALESCE(q.prompt_alt,'') != '' OR COALESCE(q.options_alt_json,'[]') != '[]' THEN 1 ELSE 0 END) AS bi_cnt
+                FROM sections s
+                LEFT JOIN questions q ON q.section_id = s.id
+                WHERE s.exam_id IN ({placeholders})
+                GROUP BY s.id
+                ORDER BY s.order_index ASC, s.id ASC
+                """,
+                exam_ids,
+            ).fetchall()
+            for sr in sec_rows:
+                eid = sr["exam_id"]
+                sections_by_exam.setdefault(eid, []).append(
+                    {
+                        "id": sr["id"],
+                        "title": sr["title"],
+                        "question_type": sr["question_type"],
+                        "question_count": sr["q_cnt"] or 0,
+                        "time_limit_seconds": sr["time_limit_seconds"] or 0,
+                        "marks_per_question": sr["marks_per_question"],
+                        "negative_marks": sr["negative_marks"],
+                        "section_max_marks": round(float(sr["sec_max_marks"] or 0.0), 2),
+                    }
+                )
+                if (sr["bi_cnt"] or 0) > 0:
+                    bilingual_map[eid] = True
+
+            for ar in conn.execute(
+                f"SELECT exam_id, COUNT(*) AS cnt FROM attempts WHERE exam_id IN ({placeholders}) AND status = 'submitted' GROUP BY exam_id",
+                exam_ids,
+            ).fetchall():
+                attempt_cnt_map[ar["exam_id"]] = ar["cnt"]
+
+            if user:
+                for ur in conn.execute(
+                    f"""
+                    SELECT a.id, a.exam_id, a.total_score, a.max_score, a.percentage, a.submitted_at
+                    FROM attempts a
+                    WHERE a.exam_id IN ({placeholders}) AND a.user_id = ? AND a.status = 'submitted'
+                    ORDER BY a.total_score DESC, a.id DESC
+                    """,
+                    [*exam_ids, user["id"]],
+                ).fetchall():
+                    if ur["exam_id"] not in user_best_map:
+                        user_best_map[ur["exam_id"]] = {
+                            "id": ur["id"],
+                            "total_score": ur["total_score"],
+                            "max_score": ur["max_score"],
+                            "percentage": ur["percentage"],
+                            "submitted_at": ur["submitted_at"],
+                        }
 
         exams_out = []
         for r in rows:
-            full = get_exam_full(conn, r["id"], include_answers=False)
+            eid = r["id"]
+            secs = sections_by_exam.get(eid, [])
+            total_marks = round(sum(s["section_max_marks"] for s in secs), 2)
+            total_questions = sum(s["question_count"] for s in secs)
+            effective_total_time = r["total_time_seconds"] or 0
+            if r["timing_mode"] == "per_section":
+                effective_total_time = sum(s["time_limit_seconds"] or 0 for s in secs)
+            elif r["timing_mode"] == "unrestricted":
+                effective_total_time = 0
+            target_category = (r["target_category"] or "General") if "target_category" in r.keys() else "General"
+            lifecycle = {"draft": "unpublished", "live": "live", "over": "attempted"}.get(r["status"], "unpublished")
+
+            full = {
+                "id": eid,
+                "title": r["title"],
+                "description": r["description"] or "",
+                "subject": r["subject"],
+                "scope": r["scope"],
+                "level": r["level"],
+                "timing_mode": r["timing_mode"],
+                "total_time_seconds": effective_total_time,
+                "status": r["status"],
+                "lifecycle": lifecycle,
+                "target_category": target_category,
+                "randomize_questions": bool(r["randomize_questions"]),
+                "randomize_options": bool(r["randomize_options"]),
+                "max_attempts": int(r["max_attempts"]) if "max_attempts" in r.keys() else 1,
+                "total_marks": total_marks,
+                "total_questions": total_questions,
+                "section_count": len(secs),
+                "sections": secs,
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+            }
             live_eligible = is_user_eligible_for_live(full, user)
             bucket = "live" if (full["status"] == "live" and live_eligible) else "practice"
             if mode == "live" and bucket != "live":
@@ -763,47 +913,13 @@ class handler(BaseHTTPRequestHandler):
             if mode == "practice" and bucket != "practice":
                 continue
 
-            attempt_cnt = conn.execute(
-                "SELECT COUNT(*) FROM attempts WHERE exam_id = ? AND status = 'submitted'",
-                (r["id"],),
-            ).fetchone()[0]
-            user_best = None
-            if user:
-                ua = conn.execute(
-                    "SELECT id, total_score, max_score, percentage, submitted_at FROM attempts WHERE exam_id = ? AND user_id = ? AND status = 'submitted' ORDER BY total_score DESC LIMIT 1",
-                    (r["id"], user["id"]),
-                ).fetchone()
-                if ua:
-                    user_best = dict(ua)
-
-            # Strip raw questions for catalog listing
-            sec_summaries = [
-                {
-                    "id": s["id"],
-                    "title": s["title"],
-                    "question_type": s["question_type"],
-                    "question_count": s["question_count"],
-                    "time_limit_seconds": s["time_limit_seconds"],
-                    "marks_per_question": s["marks_per_question"],
-                    "negative_marks": s["negative_marks"],
-                    "section_max_marks": s["section_max_marks"],
-                }
-                for s in full["sections"]
-            ]
-            full["sections"] = sec_summaries
-            full["attempt_count"] = attempt_cnt
-            full["user_best_attempt"] = user_best
-            full["has_bilingual"] = (
-                conn.execute(
-                    "SELECT COUNT(*) FROM questions WHERE exam_id = ? AND (COALESCE(prompt_alt,'') != '' OR COALESCE(options_alt_json,'[]') != '[]')",
-                    (r["id"],),
-                ).fetchone()[0]
-                > 0
-            )
+            full["attempt_count"] = attempt_cnt_map.get(eid, 0)
+            full["user_best_attempt"] = user_best_map.get(eid)
+            full["has_bilingual"] = bool(bilingual_map.get(eid, False))
             full["is_live_eligible"] = live_eligible
             full["effective_student_bucket"] = bucket
             if user and user["role"] != "admin":
-                full["attempt_status"] = get_user_attempt_status(conn, r["id"], user["id"])
+                full["attempt_status"] = get_user_attempt_status(conn, eid, user["id"])
             exams_out.append(full)
 
         subjects = [r[0] for r in conn.execute("SELECT DISTINCT subject FROM exams WHERE status IN ('live','over') ORDER BY subject").fetchall()]
@@ -815,7 +931,10 @@ class handler(BaseHTTPRequestHandler):
             "total_attempts": conn.execute("SELECT COUNT(*) FROM attempts WHERE status = 'submitted'").fetchone()[0],
             "total_candidates": conn.execute("SELECT COUNT(*) FROM users WHERE role IN ('student','gmail_user') AND is_activated = 1").fetchone()[0],
         }
-        _json_response(self, 200, {"exams": exams_out, "subjects": subjects, "categories": categories, "stats": stats})
+        return {"exams": exams_out, "subjects": subjects, "categories": categories, "stats": stats}
+
+    def _public_exams(self, conn, query: dict, user: dict | None) -> None:
+        _json_response(self, 200, self._build_public_exams_payload(conn, query, user))
 
     def _get_exam_briefing(self, conn, exam_id: int, user: dict) -> None:
         full = get_exam_full(conn, exam_id, include_answers=False)
@@ -920,6 +1039,10 @@ class handler(BaseHTTPRequestHandler):
             conn.commit()
             return self._admin_list_subjects(conn)
 
+        m_adm_export = re.fullmatch(r"/api/admin/exams/(\d+)/export", path)
+        if m_adm_export and method == "GET":
+            return self._admin_export_exam_json(conn, int(m_adm_export.group(1)))
+
         m_adm_exam = re.fullmatch(r"/api/admin/exams/(\d+)", path)
         if m_adm_exam:
             eid = int(m_adm_exam.group(1))
@@ -1011,6 +1134,20 @@ class handler(BaseHTTPRequestHandler):
             if method == "PUT":
                 return self._admin_update_attempt_limits(conn, eid, body)
 
+        if method == "GET" and path == "/api/admin/badges":
+            frozen_cnt = conn.execute(
+                "SELECT COUNT(*) FROM attempts WHERE status = 'in_progress' AND is_frozen = 1"
+            ).fetchone()[0]
+            live_cnt = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM attempts a
+                JOIN exams e ON e.id = a.exam_id
+                WHERE a.status = 'in_progress' AND e.status = 'live'
+                """
+            ).fetchone()[0]
+            return _json_response(self, 200, {"frozen_count": frozen_cnt, "live_candidates_count": live_cnt})
+
         if method == "GET" and path == "/api/admin/proctoring":
             return _json_response(self, 200, get_frozen_attempts_for_admin(conn))
 
@@ -1033,6 +1170,76 @@ class handler(BaseHTTPRequestHandler):
             return _json_response(self, 200, admin_finish_attempt(conn, int(m_fin_att.group(1))))
 
         _json_response(self, 404, {"error": f"Unknown admin endpoint: {method} {path}"})
+
+    def _admin_export_exam_json(self, conn, exam_id: int) -> None:
+        ex = get_exam_full(conn, exam_id, include_answers=True)
+        if not ex:
+            return _json_response(self, 404, {"error": "Exam not found"})
+
+        sections_out = []
+        for s in ex.get("sections", []):
+            qs_out = []
+            for q in s.get("questions", []):
+                q_obj = {
+                    "question_type": q["question_type"],
+                    "prompt": q["prompt"],
+                    "correct_answer": q["correct_answer"],
+                    "difficulty": q.get("difficulty", "Medium"),
+                    "topic": q.get("topic", ""),
+                    "solution": q.get("solution", ""),
+                }
+                if q["question_type"] in ("single_choice", "multi_choice"):
+                    q_obj["options"] = [o["text"] for o in q.get("options", [])]
+                if q.get("marks") is not None:
+                    q_obj["marks"] = q["marks"]
+                if q.get("negative_marks") is not None:
+                    q_obj["negative_marks"] = q["negative_marks"]
+                if q.get("has_alt_language") or q.get("prompt_alt") or q.get("options_alt") or q.get("solution_alt"):
+                    q_obj["secondary_language"] = q.get("secondary_language") or "Hindi"
+                    if q.get("prompt_alt"):
+                        q_obj["prompt_alt"] = q["prompt_alt"]
+                    if q.get("options_alt"):
+                        q_obj["options_alt"] = [o["text"] for o in q["options_alt"]]
+                    if q.get("solution_alt"):
+                        q_obj["solution_alt"] = q["solution_alt"]
+                qs_out.append(q_obj)
+
+            sections_out.append(
+                {
+                    "title": s["title"],
+                    "description": s.get("description", ""),
+                    "question_type": s["question_type"],
+                    "time_limit_seconds": s.get("time_limit_seconds", 0),
+                    "marks_per_question": s.get("marks_per_question", 1.0),
+                    "negative_marks": s.get("negative_marks", 0.0),
+                    "questions": qs_out,
+                }
+            )
+
+        payload = {
+            "exam": {
+                "title": ex["title"],
+                "description": ex.get("description", ""),
+                "subject": ex["subject"],
+                "target_category": ex.get("target_category", "General"),
+                "scope": ex["scope"],
+                "level": ex["level"],
+                "timing_mode": ex["timing_mode"],
+                "total_time_seconds": ex.get("total_time_seconds", 0),
+                "status": ex.get("status", "draft"),
+                "max_attempts": ex.get("max_attempts", 1),
+                "randomize_questions": bool(ex.get("randomize_questions", True)),
+                "randomize_options": bool(ex.get("randomize_options", True)),
+            },
+            "sections": sections_out,
+        }
+        slug = re.sub(r"[^a-z0-9]+", "_", ex["title"].lower()).strip("_") or f"exam_{exam_id}"
+        _json_response(
+            self,
+            200,
+            payload,
+            extra_headers={"Content-Disposition": f'attachment; filename="{slug}.json"'},
+        )
 
     def _admin_create_exam(self, conn, body: dict, admin_id: int) -> None:
         title = str(body.get("title") or "").strip()

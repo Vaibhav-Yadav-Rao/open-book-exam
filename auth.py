@@ -1,5 +1,6 @@
 """Authentication, password hashing, Google ID token verification, and session helpers."""
 
+import base64
 import hashlib
 import hmac
 import json
@@ -105,13 +106,62 @@ def verify_google_id_token(id_token: str, expected_client_id: str) -> dict:
     return {"email": email, "name": name, "sub": str(claims.get("sub") or "")}
 
 
+def _b64u_encode(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def _b64u_decode(data: str) -> bytes:
+    pad = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + pad)
+
+
+def _decode_signed_token(token: str) -> dict | None:
+    if not token or not token.startswith("obe1.") or len(token) > 1024:
+        return None
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    _, payload_b64, sig_b64 = parts
+    expected_sig = _b64u_encode(
+        hmac.new(config.get_session_secret(), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    )
+    if not hmac.compare_digest(sig_b64, expected_sig):
+        return None
+    try:
+        payload = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+        if not isinstance(payload, dict):
+            return None
+        if int(payload.get("exp") or 0) <= int(time.time()):
+            return None
+        return payload
+    except Exception:
+        return None
+
+
 def create_session(conn, user_id: int) -> str:
-    token = secrets.token_urlsafe(32)
+    row = conn.execute("SELECT id, role, email, student_id FROM users WHERE id = ?", (user_id,)).fetchone()
     now = datetime.now(timezone.utc)
     expires = now + timedelta(hours=SESSION_TTL_HOURS)
+    exp_ts = int(expires.timestamp())
+    jti = secrets.token_hex(12)
+    ident = ""
+    role = ""
+    if row:
+        role = row["role"]
+        ident = (row["student_id"] or "") if role == "student" else (row["email"] or "")
+    payload_bytes = json.dumps(
+        {"uid": int(user_id), "role": role, "ident": str(ident).lower(), "exp": exp_ts, "jti": jti},
+        separators=(",", ":"),
+    ).encode("utf-8")
+    payload_b64 = _b64u_encode(payload_bytes)
+    sig_b64 = _b64u_encode(
+        hmac.new(config.get_session_secret(), payload_b64.encode("ascii"), hashlib.sha256).digest()
+    )
+    token = f"obe1.{payload_b64}.{sig_b64}"
     conn.execute("DELETE FROM sessions WHERE expires_at <= ?", (now.isoformat(),))
+    conn.execute("DELETE FROM revoked_tokens WHERE expires_at <= ?", (now.isoformat(),))
     conn.execute(
-        "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+        "INSERT OR REPLACE INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
         (token, user_id, now.isoformat(), expires.isoformat()),
     )
     conn.commit()
@@ -119,8 +169,33 @@ def create_session(conn, user_id: int) -> str:
 
 
 def get_user_by_token(conn, token: str | None) -> dict | None:
-    if not token or len(token) > 256:
+    if not token or len(token) > 1024:
         return None
+
+    payload = _decode_signed_token(token)
+    if payload is not None:
+        jti = str(payload.get("jti") or "")
+        if jti:
+            rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
+            if rev:
+                return None
+        uid = int(payload.get("uid") or 0)
+        role = str(payload.get("role") or "")
+        ident = str(payload.get("ident") or "").strip().lower()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        if row:
+            actual_ident = (row["student_id"] or "") if row["role"] == "student" else (row["email"] or "")
+            if row["role"] != role or (ident and str(actual_ident).strip().lower() != ident):
+                row = None
+        if not row and role == "admin" and ident:
+            row = conn.execute(
+                "SELECT * FROM users WHERE role = 'admin' AND LOWER(email) = ?",
+                (ident,),
+            ).fetchone()
+        if not row or row["is_blocked"]:
+            return None
+        return serialize_user(row)
+
     row = conn.execute(
         """
         SELECT u.*, s.expires_at
@@ -148,6 +223,13 @@ def get_user_by_token(conn, token: str | None) -> dict | None:
 
 def revoke_session(conn, token: str | None) -> None:
     if token:
+        payload = _decode_signed_token(token)
+        if payload and payload.get("jti"):
+            exp_iso = datetime.fromtimestamp(int(payload["exp"]), tz=timezone.utc).isoformat()
+            conn.execute(
+                "INSERT OR IGNORE INTO revoked_tokens (jti, expires_at) VALUES (?, ?)",
+                (str(payload["jti"]), exp_iso),
+            )
         conn.execute("DELETE FROM sessions WHERE token = ?", (token,))
         conn.commit()
 

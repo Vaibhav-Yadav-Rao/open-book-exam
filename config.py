@@ -1,5 +1,6 @@
 """Environment configuration loader for Open Book Exam."""
 
+import hashlib
 import os
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -35,3 +36,22 @@ def get_admin_setup_key() -> str:
 
 def get_allowed_cors_origin() -> str:
     return os.environ.get("CORS_ALLOWED_ORIGIN", "").strip()
+
+
+def get_session_secret() -> bytes:
+    """Derive a consistent HMAC key shared across serverless worker instances."""
+    explicit = os.environ.get("SESSION_SECRET", "").strip()
+    if explicit:
+        seed = explicit
+    else:
+        parts = [
+            os.environ.get("ADMIN_SETUP_KEY", "").strip(),
+            os.environ.get("ADMIN_PASSWORD", "").strip(),
+            os.environ.get("ADMIN_EMAIL", "").strip().lower(),
+            os.environ.get("GOOGLE_CLIENT_ID", "").strip(),
+        ]
+        if any(parts):
+            seed = "|".join(parts)
+        else:
+            seed = f"local-dev:{os.path.abspath(ROOT_DIR)}"
+    return hashlib.sha256(f"open-book-exam-session-v1:{seed}".encode("utf-8")).digest()
