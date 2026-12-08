@@ -999,6 +999,131 @@ ANSWER: A
             self.assertEqual(st_ic, 200, f"{icon_path} should return 200")
             self.assertIn(expected_mime, hdr_ic, f"{icon_path} Content-Type mismatch")
 
+    def test_13_turso_http_driver_section_boundaries_and_loader(self):
+        from unittest import mock
+        import sqlite3
+        import turso_db
+
+        # 1. TURSO_DATABASE_URL resolution & TursoConnection Hrana v2 driver
+        prev_turso_url = os.environ.get("TURSO_DATABASE_URL")
+        prev_turso_tok = os.environ.get("TURSO_AUTH_TOKEN")
+        try:
+            os.environ["TURSO_DATABASE_URL"] = "libsql://demo-exam.turso.io"
+            os.environ["TURSO_AUTH_TOKEN"] = "tok-secret"
+            self.assertEqual(database.get_db_path(), "turso:https://demo-exam.turso.io")
+
+            captured_payloads = []
+
+            class _FakeResp:
+                def __init__(self, body: dict):
+                    self._raw = json.dumps(body).encode("utf-8")
+
+                def read(self):
+                    return self._raw
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=12.0):
+                payload = json.loads(req.data.decode("utf-8"))
+                captured_payloads.append((req.full_url, payload))
+                sql_first = payload["requests"][0].get("stmt", {}).get("sql", "")
+                if sql_first.upper().startswith("INSERT INTO FAIL"):
+                    return _FakeResp({
+                        "baton": "baton-1",
+                        "results": [{"type": "error", "error": {"message": "UNIQUE constraint failed: users.email"}}],
+                    })
+                if sql_first.upper().startswith("INSERT"):
+                    return _FakeResp({
+                        "baton": "baton-1",
+                        "results": [{"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 1, "last_insert_rowid": "42"}}}],
+                    })
+                return _FakeResp({
+                    "baton": "baton-1",
+                    "results": [
+                        {
+                            "type": "ok",
+                            "response": {
+                                "result": {
+                                    "cols": [{"name": "id"}, {"name": "name"}],
+                                    "rows": [[{"type": "integer", "value": "42"}, {"type": "text", "value": "Ada"}]],
+                                    "affected_row_count": 0,
+                                }
+                            },
+                        }
+                    ],
+                })
+
+            with mock.patch("turso_db.urllib.request.urlopen", side_effect=fake_urlopen):
+                tconn = database.get_connection()
+                self.assertIsInstance(tconn, turso_db.TursoConnection)
+                tconn.execute("INSERT INTO users(name) VALUES (?)", ("Ada",))
+                last_id = tconn.execute("SELECT last_insert_rowid()").fetchone()[0]
+                self.assertEqual(last_id, 42)
+                row = tconn.execute("SELECT id, name FROM users WHERE id = ?", (42,)).fetchone()
+                self.assertEqual(row["id"], 42)
+                self.assertEqual(row["name"], "Ada")
+                self.assertEqual(dict(row), {"id": 42, "name": "Ada"})
+                with self.assertRaises(sqlite3.IntegrityError):
+                    tconn.execute("INSERT INTO FAIL VALUES (1)")
+                tconn.close()
+
+            self.assertTrue(captured_payloads[0][0].endswith("/v2/pipeline"))
+        finally:
+            if prev_turso_url is not None:
+                os.environ["TURSO_DATABASE_URL"] = prev_turso_url
+            else:
+                os.environ.pop("TURSO_DATABASE_URL", None)
+            if prev_turso_tok is not None:
+                os.environ["TURSO_AUTH_TOKEN"] = prev_turso_tok
+            else:
+                os.environ.pop("TURSO_AUTH_TOKEN", None)
+
+        # 2. Monotonic forward-only current_section_index on server save
+        st_adm, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm["token"]
+
+        st_gm, gm = self.api(
+            "POST",
+            "/api/auth/gmail-signup",
+            {"username": "SecBoundUser", "gmail": "secbound_tester@gmail.com", "password": "Password123!"},
+        )
+        self.assertEqual(st_gm, 201)
+        stu_tok = gm["token"]
+
+        st_start, start_res = self.api("POST", "/api/exams/1/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_start, 200)
+        att_id = start_res["attempt_id"]
+
+        st_s1, _ = self.api("POST", f"/api/attempts/{att_id}/save", {"current_section_index": 2, "total_time_spent_seconds": 15}, token=stu_tok)
+        self.assertEqual(st_s1, 200)
+        st_s2, _ = self.api("POST", f"/api/attempts/{att_id}/save", {"current_section_index": 0, "total_time_spent_seconds": 25}, token=stu_tok)
+        self.assertEqual(st_s2, 200)
+
+        st_res, resume_res = self.api("POST", "/api/exams/1/start", {"force_new": False}, token=stu_tok)
+        self.assertEqual(st_res, 200)
+        self.assertEqual(resume_res["current_section_index"], 2)
+
+        # 3. Loading indicator & section lock confirmation present in served assets
+        st_idx, idx_html, _ = invoke_handler("GET", "/")
+        self.assertEqual(st_idx, 200)
+        self.assertIn("top-loading-bar", idx_html)
+        self.assertIn("global-loading-pill", idx_html)
+
+        st_api_js, api_js, _ = invoke_handler("GET", "/js/api.js")
+        self.assertEqual(st_api_js, 200)
+        self.assertIn("btn-spinner", api_js)
+        self.assertIn("_lockTriggerButton", api_js)
+
+        st_stu_js, stu_js, _ = invoke_handler("GET", "/js/student.js")
+        self.assertEqual(st_stu_js, 200)
+        self.assertIn("Proceed to Next Section?", stu_js)
+        self.assertIn("cannot return", stu_js)
+
 
 if __name__ == "__main__":
     unittest.main()

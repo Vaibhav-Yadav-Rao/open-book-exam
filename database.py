@@ -6,13 +6,23 @@ import sqlite3
 from datetime import datetime, timedelta, timezone
 
 from auth import hash_password, utc_now_iso
+from turso_db import TursoConnection, normalize_turso_http_url
 
 DEFAULT_DB_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "exam_platform.db")
+
+
+def is_turso_configured(db_path: str | None = None) -> bool:
+    if db_path and not str(db_path).startswith("turso:"):
+        return False
+    return bool(os.environ.get("TURSO_DATABASE_URL", "").strip())
 
 
 def get_db_path(db_path: str | None = None) -> str:
     if db_path:
         return db_path
+    turso_url = os.environ.get("TURSO_DATABASE_URL", "").strip()
+    if turso_url:
+        return f"turso:{normalize_turso_http_url(turso_url)}"
     env_path = os.environ.get("EXAM_DB_PATH", "").strip()
     if env_path:
         return env_path
@@ -21,8 +31,15 @@ def get_db_path(db_path: str | None = None) -> str:
     return DEFAULT_DB_PATH
 
 
-def get_connection(db_path: str | None = None) -> sqlite3.Connection:
+def get_connection(db_path: str | None = None):
     path = get_db_path(db_path)
+    if path.startswith("turso:"):
+        conn = TursoConnection(
+            path[len("turso:") :],
+            auth_token=os.environ.get("TURSO_AUTH_TOKEN", ""),
+        )
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -38,6 +55,19 @@ def get_connection(db_path: str | None = None) -> sqlite3.Connection:
 def init_db(db_path: str | None = None) -> None:
     conn = get_connection(db_path)
     try:
+        if isinstance(conn, TursoConnection):
+            # Fast-path cold starts on already-initialized Turso databases
+            try:
+                has_revoked = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_tokens'"
+                ).fetchone()
+                if has_revoked:
+                    ex_cnt = conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0]
+                    adm_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
+                    if ex_cnt > 0 and adm_cnt > 0:
+                        return
+            except Exception:
+                pass
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS users (

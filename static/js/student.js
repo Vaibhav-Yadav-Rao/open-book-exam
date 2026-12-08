@@ -747,8 +747,8 @@ async function openExamBriefing(examId) {
             ex.timing_mode === "per_section"
               ? "Each section has its own strict countdown timer. When a section timer expires, your responses are saved and you automatically move to the next section."
               : ex.timing_mode === "overall"
-              ? "Sections share a combined countdown timer. You may navigate freely between sections until you submit or the timer expires."
-              : "This test has no time limit. Your elapsed time is still recorded for time-utilization analytics."
+              ? "Sections share a combined countdown timer. Section boundaries are forward-only: once you confirm and move to the next section, you cannot return."
+              : "This test has no time limit, but section boundaries are forward-only: once you move to the next section, you cannot return. Your elapsed time is recorded for analytics."
           }
           Questions and options are shuffled uniquely for your attempt.
           <br/><strong>Proctoring Rule:</strong> Switching browser tabs or opening another app is prohibited. First brief switch (&le;15s) issues a final warning; leaving for &gt;15s or switching again auto-submits your test.
@@ -892,9 +892,13 @@ async function startExamAttempt(examId, forceNew = false) {
       mobilePaletteOpen: false,
     };
 
+    // Enforce forward-only section locks on resume
+    for (let i = 0; i < ExamSession.activeSecIdx; i++) {
+      ExamSession.lockedSections.add(i);
+    }
     // If resuming a per_section timed exam, skip already-expired sections
     if (exam.timing_mode === "per_section") {
-      for (let i = 0; i < exam.sections.length; i++) {
+      for (let i = ExamSession.activeSecIdx; i < exam.sections.length; i++) {
         const s = exam.sections[i];
         const spent = sectionTimes[String(s.id)] || 0;
         if (s.time_limit_seconds > 0 && spent >= s.time_limit_seconds && i < exam.sections.length - 1) {
@@ -1069,12 +1073,16 @@ function renderExamRunner() {
 
   const secTabsHtml = exam.sections
     .map((s, idx) => {
-      const isLocked = ExamSession.lockedSections.has(idx) || (exam.timing_mode === "per_section" && idx !== ExamSession.activeSecIdx);
+      const isLocked =
+        ExamSession.lockedSections.has(idx) ||
+        idx < ExamSession.activeSecIdx ||
+        (exam.timing_mode === "per_section" && idx !== ExamSession.activeSecIdx);
       const isActive = idx === ExamSession.activeSecIdx;
+      const lockMark = isLocked && idx < ExamSession.activeSecIdx ? " (Locked)" : "";
       return `
         <button class="sec-pill ${isActive ? "active" : ""} ${isLocked && !isActive ? "locked" : ""}"
-                onclick="switchRunnerSection(${idx})" ${isLocked && !isActive ? "disabled" : ""}>
-          ${idx + 1}. ${escapeHtml(s.title)}
+                onclick="switchRunnerSection(${idx})" ${isLocked && !isActive ? "disabled aria-disabled=\"true\"" : ""}>
+          ${idx + 1}. ${escapeHtml(s.title)}${lockMark}
         </button>
       `;
     })
@@ -1319,8 +1327,37 @@ function nextQuestion() {
   }
 }
 
-function switchRunnerSection(idx) {
-  if (ExamSession.exam.timing_mode === "per_section") return;
+async function switchRunnerSection(idx) {
+  if (!ExamSession || ExamSession.submitting) return;
+  if (ExamSession.exam.timing_mode === "per_section") {
+    showToast("Per-section timed exams advance strictly in order.", "info");
+    return;
+  }
+  if (idx === ExamSession.activeSecIdx) return;
+  if (idx < ExamSession.activeSecIdx || ExamSession.lockedSections.has(idx)) {
+    showToast("Previous sections are locked. You cannot return after leaving a section.", "error");
+    return;
+  }
+
+  const curSec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+  const nextSec = ExamSession.exam.sections[idx];
+  if (!nextSec) return;
+  const secAnsCount = (curSec?.questions || []).filter((sq) => {
+    const a = ExamSession.answers[String(sq.id)];
+    return a !== undefined && a !== null && a !== "" && !(Array.isArray(a) && a.length === 0);
+  }).length;
+
+  const confirmed = await showConfirmDialog({
+    title: `Proceed to Section ${idx + 1}?`,
+    message: `You have answered ${secAnsCount} of ${(curSec?.questions || []).length} questions in "${curSec?.title}". Once you move to "${nextSec.title}", previous sections will be locked and you cannot return.`,
+    confirmText: "Proceed Forward",
+    cancelText: "Stay in Current Section",
+  });
+  if (!confirmed) return;
+
+  for (let i = ExamSession.activeSecIdx; i < idx; i++) {
+    ExamSession.lockedSections.add(i);
+  }
   ExamSession.activeSecIdx = idx;
   ExamSession.activeQIdx = 0;
   saveRunnerProgressSilent();
@@ -1328,17 +1365,24 @@ function switchRunnerSection(idx) {
 }
 
 async function advanceNextSection() {
+  if (!ExamSession || ExamSession.submitting) return;
   if (ExamSession.activeSecIdx < ExamSession.exam.sections.length - 1) {
-    if (ExamSession.exam.timing_mode === "per_section") {
-      const confirmed = await showConfirmDialog({
-        title: "Proceed to Next Section?",
-        message: "This exam uses per-section timers. Once you move to the next section, you cannot return to this section.",
-        confirmText: "Proceed to Next Section",
-        cancelText: "Stay in Section",
-      });
-      if (!confirmed) return;
-      ExamSession.lockedSections.add(ExamSession.activeSecIdx);
-    }
+    const curSec = ExamSession.exam.sections[ExamSession.activeSecIdx];
+    const nextSec = ExamSession.exam.sections[ExamSession.activeSecIdx + 1];
+    const secAnsCount = (curSec?.questions || []).filter((sq) => {
+      const a = ExamSession.answers[String(sq.id)];
+      return a !== undefined && a !== null && a !== "" && !(Array.isArray(a) && a.length === 0);
+    }).length;
+
+    const confirmed = await showConfirmDialog({
+      title: "Proceed to Next Section?",
+      message: `You have answered ${secAnsCount} of ${(curSec?.questions || []).length} questions in "${curSec?.title}". Once you move to "${nextSec?.title}", you cannot return to this section.`,
+      confirmText: "Proceed to Next Section",
+      cancelText: "Stay in Section",
+    });
+    if (!confirmed) return;
+
+    ExamSession.lockedSections.add(ExamSession.activeSecIdx);
     ExamSession.activeSecIdx += 1;
     ExamSession.activeQIdx = 0;
     saveRunnerProgressSilent();

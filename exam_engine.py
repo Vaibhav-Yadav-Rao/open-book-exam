@@ -607,10 +607,11 @@ def save_attempt_progress(
         sec_json = json.dumps(section_times) if section_times is not None else attempt["section_time_spent_json"]
         tot_t = int(total_time_spent_seconds) if total_time_spent_seconds is not None else attempt["total_time_spent_seconds"]
         pw = max(int(proctor_warnings or 0), int(attempt["proctor_warnings"] or 0)) if "proctor_warnings" in attempt.keys() else 0
+        prev_sec_idx = int(attempt["current_section_index"] or 0) if "current_section_index" in attempt.keys() else 0
         cur_sec_idx = (
-            int(current_section_index)
+            max(prev_sec_idx, int(current_section_index))
             if current_section_index is not None
-            else (int(attempt["current_section_index"] or 0) if "current_section_index" in attempt.keys() else 0)
+            else prev_sec_idx
         )
         conn.execute(
             "UPDATE attempts SET section_time_spent_json = ?, total_time_spent_seconds = ?, proctor_warnings = ?, current_section_index = ? WHERE id = ?",

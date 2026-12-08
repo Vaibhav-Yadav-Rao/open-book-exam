@@ -115,24 +115,26 @@ _INITIALIZED_DB_PATHS: set[str] = set()
 
 
 def _ensure_db_ready() -> None:
-    """Lazily initialize and normalize the configured SQLite database once per path."""
-    db_path = os.path.abspath(get_db_path())
-    if db_path in _INITIALIZED_DB_PATHS:
+    """Lazily initialize and normalize the configured database once per path."""
+    raw_path = get_db_path()
+    db_key = raw_path if str(raw_path).startswith("turso:") else os.path.abspath(raw_path)
+    if db_key in _INITIALIZED_DB_PATHS:
         return
     with _DB_INIT_LOCK:
-        if db_path in _INITIALIZED_DB_PATHS:
+        if db_key in _INITIALIZED_DB_PATHS:
             return
-        init_db(db_path)
-        conn = get_connection(db_path)
-        try:
-            has_submitted = conn.execute(
-                "SELECT 1 FROM attempts WHERE status = 'submitted' LIMIT 1"
-            ).fetchone()
-            if has_submitted:
-                recalculate_all_submitted_attempts(conn)
-        finally:
-            conn.close()
-        _INITIALIZED_DB_PATHS.add(db_path)
+        init_db(raw_path)
+        if not str(raw_path).startswith("turso:"):
+            conn = get_connection(raw_path)
+            try:
+                has_submitted = conn.execute(
+                    "SELECT 1 FROM attempts WHERE status = 'submitted' LIMIT 1"
+                ).fetchone()
+                if has_submitted:
+                    recalculate_all_submitted_attempts(conn)
+            finally:
+                conn.close()
+        _INITIALIZED_DB_PATHS.add(db_key)
 
 
 def _is_safe_subpath(base_dir: str, candidate_path: str) -> bool:

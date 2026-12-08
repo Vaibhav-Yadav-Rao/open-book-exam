@@ -35,7 +35,108 @@ function toggleTheme() {
   applyTheme(current === "dark" ? "light" : "dark");
 }
 
-async function apiRequest(method, path, body = null) {
+let _activeReqCount = 0;
+let _pillDelayTimer = null;
+let _lastActionTrigger = { el: null, ts: 0 };
+const _inFlightMutations = new Set();
+
+if (typeof document !== "undefined") {
+  document.addEventListener(
+    "click",
+    (ev) => {
+      const btn = ev.target?.closest?.("button, [role='button']");
+      if (btn && !btn.disabled) {
+        _lastActionTrigger = { el: btn, ts: Date.now() };
+      }
+    },
+    true
+  );
+  document.addEventListener(
+    "submit",
+    (ev) => {
+      const subBtn = ev.submitter || ev.target?.querySelector?.("button[type='submit'], button:not([type])");
+      if (subBtn && !subBtn.disabled) {
+        _lastActionTrigger = { el: subBtn, ts: Date.now() };
+      }
+    },
+    true
+  );
+}
+
+function _inferLoadingText(method, path) {
+  if (path.includes("/auth/")) return "Authenticating...";
+  if (path.includes("/submit") || path.includes("/evaluate")) return "Submitting answers...";
+  if (path.includes("/import/")) return "Processing import...";
+  if (path.includes("/export")) return "Preparing JSON download...";
+  if (path.includes("/analytics")) return "Loading analytics...";
+  if (method === "GET") return "Loading...";
+  if (method === "DELETE") return "Deleting...";
+  return "Saving changes...";
+}
+
+function _beginUiLoading(labelText) {
+  _activeReqCount += 1;
+  const bar = document.getElementById("top-loading-bar");
+  if (bar) bar.classList.add("active");
+  const txt = document.getElementById("global-loading-text");
+  if (txt && labelText) txt.textContent = labelText;
+  if (!_pillDelayTimer) {
+    _pillDelayTimer = setTimeout(() => {
+      _pillDelayTimer = null;
+      if (_activeReqCount > 0) {
+        document.getElementById("global-loading-pill")?.classList.remove("hidden");
+      }
+    }, 180);
+  }
+}
+
+function _endUiLoading() {
+  _activeReqCount = Math.max(0, _activeReqCount - 1);
+  if (_activeReqCount === 0) {
+    if (_pillDelayTimer) {
+      clearTimeout(_pillDelayTimer);
+      _pillDelayTimer = null;
+    }
+    document.getElementById("top-loading-bar")?.classList.remove("active");
+    document.getElementById("global-loading-pill")?.classList.add("hidden");
+  }
+}
+
+function _lockTriggerButton() {
+  const { el, ts } = _lastActionTrigger;
+  _lastActionTrigger = { el: null, ts: 0 };
+  if (!el || !el.isConnected || Date.now() - ts > 350 || el.dataset.loadingLocked === "1") {
+    return null;
+  }
+  if (el.id === "nav-hamburger-btn" || el.id === "theme-toggle-btn") return null;
+  el.dataset.loadingLocked = "1";
+  const wasDisabled = Boolean(el.disabled);
+  const origHtml = el.innerHTML;
+  el.disabled = true;
+  el.classList.add("is-loading");
+  el.innerHTML = `<span class="btn-spinner"></span><span>Working...</span>`;
+  return () => {
+    if (el.isConnected) {
+      el.innerHTML = origHtml;
+      el.classList.remove("is-loading");
+      el.disabled = wasDisabled;
+    }
+    delete el.dataset.loadingLocked;
+  };
+}
+
+async function apiRequest(method, path, body = null, reqOpts = {}) {
+  const isSilent =
+    Boolean(reqOpts.silent) ||
+    path === "/api/admin/badges" ||
+    path.endsWith("/save") ||
+    path.endsWith("/status");
+
+  const mutKey = method !== "GET" ? `${method}:${path}` : null;
+  if (!isSilent && mutKey && _inFlightMutations.has(mutKey)) {
+    throw new Error("Request already in progress. Please wait...");
+  }
+
   const headers = { "Content-Type": "application/json" };
   if (window.AppState.token) {
     headers["Authorization"] = `Bearer ${window.AppState.token}`;
@@ -45,27 +146,40 @@ async function apiRequest(method, path, body = null) {
     opts.body = JSON.stringify(body);
   }
 
-  let res;
-  try {
-    res = await fetch(path, opts);
-    if (method === "GET" && res.status >= 502 && res.status <= 504) {
-      await new Promise((r) => setTimeout(r, 250));
-      res = await fetch(path, opts);
-    }
-  } catch (netErr) {
-    if (method === "GET") {
-      await new Promise((r) => setTimeout(r, 250));
-      res = await fetch(path, opts);
-    } else {
-      throw netErr;
-    }
+  let releaseBtn = null;
+  if (!isSilent) {
+    if (mutKey) _inFlightMutations.add(mutKey);
+    releaseBtn = _lockTriggerButton();
+    _beginUiLoading(reqOpts.loadingText || _inferLoadingText(method, path));
   }
 
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+  try {
+    let res;
+    try {
+      res = await fetch(path, opts);
+      if (method === "GET" && res.status >= 502 && res.status <= 504) {
+        await new Promise((r) => setTimeout(r, 250));
+        res = await fetch(path, opts);
+      }
+    } catch (netErr) {
+      if (method === "GET") {
+        await new Promise((r) => setTimeout(r, 250));
+        res = await fetch(path, opts);
+      } else {
+        throw netErr;
+      }
+    }
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error(data.error || `Request failed (${res.status})`);
+    }
+    return data;
+  } finally {
+    if (mutKey) _inFlightMutations.delete(mutKey);
+    if (releaseBtn) releaseBtn();
+    if (!isSilent) _endUiLoading();
   }
-  return data;
 }
 
 function escapeHtml(str) {

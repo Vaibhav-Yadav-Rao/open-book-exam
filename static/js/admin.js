@@ -1910,7 +1910,7 @@ async function deleteStudentUser(uid) {
 /* LIVE TEST CANDIDATE MONITOR */
 async function renderAdminLiveCandidates(silent = false) {
   try {
-    const data = await apiRequest("GET", "/api/admin/live-candidates");
+    const data = await apiRequest("GET", "/api/admin/live-candidates", null, { silent });
     const list = data.candidates || [];
 
     const lBtn = document.getElementById("admin-live-tab-btn");
@@ -2295,7 +2295,7 @@ function exportAnalyticsCsv() {
 /* PROCTORING MONITOR (FROZEN EXAMS -> RESUME OR FINISH) */
 async function renderAdminProctoring(silent = false) {
   try {
-    const data = await apiRequest("GET", "/api/admin/proctoring");
+    const data = await apiRequest("GET", "/api/admin/proctoring", null, { silent });
     const frozen = data.frozen || [];
     const history = data.proctor_history || [];
 
