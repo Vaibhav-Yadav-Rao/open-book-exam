@@ -33,6 +33,7 @@ from auth import (
 from database import get_connection, get_db_path, init_db
 from exam_engine import (
     admin_finish_attempt,
+    admin_freeze_attempt,
     admin_resume_attempt,
     build_exam_question_analysis,
     evaluate_practice_session,
@@ -63,6 +64,7 @@ from parsers import (
     parse_csv_payload,
     parse_json_payload,
     parse_txt_payload,
+    sanitize_image_url,
     VALID_TYPES,
 )
 
@@ -456,7 +458,7 @@ class handler(BaseHTTPRequestHandler):
             if method == "POST" and m_save:
                 if not user:
                     return _json_response(self, 401, {"error": "Authentication required"})
-                save_attempt_progress(
+                save_res = save_attempt_progress(
                     conn,
                     int(m_save.group(1)),
                     user["id"],
@@ -467,8 +469,9 @@ class handler(BaseHTTPRequestHandler):
                     total_time_spent_seconds=body.get("total_time_spent_seconds"),
                     proctor_warnings=body.get("proctor_warnings"),
                     current_section_index=body.get("current_section_index"),
+                    current_question_index=body.get("current_question_index"),
                 )
-                return _json_response(self, 200, {"ok": True})
+                return _json_response(self, 200, save_res)
 
             m_prac_start = re.fullmatch(r"/api/practice/(\d+)/start", path)
             if method == "POST" and m_prac_start:
@@ -528,6 +531,8 @@ class handler(BaseHTTPRequestHandler):
                     section_times=body.get("section_times"),
                     total_time_spent_seconds=body.get("total_time_spent_seconds"),
                     proctor_warnings=body.get("proctor_warnings"),
+                    current_section_index=body.get("current_section_index"),
+                    current_question_index=body.get("current_question_index"),
                 )
                 return _json_response(self, 200, st)
 
@@ -832,16 +837,24 @@ class handler(BaseHTTPRequestHandler):
             ).fetchall()
             for sr in sec_rows:
                 eid = sr["exam_id"]
+                pool_count = int(sr["questions_to_serve"] or 0) if "questions_to_serve" in sr.keys() else 0
+                pool_total = sr["q_cnt"] or 0
+                served_cnt = min(pool_count, pool_total) if pool_count > 0 else pool_total
+                raw_sec_max = float(sr["sec_max_marks"] or 0.0)
+                if 0 < served_cnt < pool_total and pool_total > 0:
+                    raw_sec_max = (raw_sec_max / pool_total) * served_cnt
                 sections_by_exam.setdefault(eid, []).append(
                     {
                         "id": sr["id"],
                         "title": sr["title"],
                         "question_type": sr["question_type"],
-                        "question_count": sr["q_cnt"] or 0,
+                        "question_count": served_cnt,
+                        "questions_to_serve": pool_count,
+                        "pool_total_questions": pool_total,
                         "time_limit_seconds": sr["time_limit_seconds"] or 0,
                         "marks_per_question": sr["marks_per_question"],
                         "negative_marks": sr["negative_marks"],
-                        "section_max_marks": round(float(sr["sec_max_marks"] or 0.0), 2),
+                        "section_max_marks": round(raw_sec_max, 2),
                     }
                 )
                 if (sr["bi_cnt"] or 0) > 0:
@@ -1045,6 +1058,10 @@ class handler(BaseHTTPRequestHandler):
         if m_adm_export and method == "GET":
             return self._admin_export_exam_json(conn, int(m_adm_export.group(1)))
 
+        m_adm_clone = re.fullmatch(r"/api/admin/exams/(\d+)/clone", path)
+        if m_adm_clone and method == "POST":
+            return self._admin_clone_exam(conn, int(m_adm_clone.group(1)), user["id"])
+
         m_adm_exam = re.fullmatch(r"/api/admin/exams/(\d+)", path)
         if m_adm_exam:
             eid = int(m_adm_exam.group(1))
@@ -1167,6 +1184,10 @@ class handler(BaseHTTPRequestHandler):
         if method == "POST" and m_res_att:
             return _json_response(self, 200, admin_resume_attempt(conn, int(m_res_att.group(1))))
 
+        m_frz_att = re.fullmatch(r"/api/admin/attempts/(\d+)/freeze", path)
+        if method == "POST" and m_frz_att:
+            return _json_response(self, 200, admin_freeze_attempt(conn, int(m_frz_att.group(1)), reason=body.get("reason")))
+
         m_fin_att = re.fullmatch(r"/api/admin/attempts/(\d+)/finish", path)
         if method == "POST" and m_fin_att:
             return _json_response(self, 200, admin_finish_attempt(conn, int(m_fin_att.group(1))))
@@ -1196,6 +1217,8 @@ class handler(BaseHTTPRequestHandler):
                     q_obj["marks"] = q["marks"]
                 if q.get("negative_marks") is not None:
                     q_obj["negative_marks"] = q["negative_marks"]
+                if q.get("image_url"):
+                    q_obj["image_url"] = q["image_url"]
                 if q.get("has_alt_language") or q.get("prompt_alt") or q.get("options_alt") or q.get("solution_alt"):
                     q_obj["secondary_language"] = q.get("secondary_language") or "Hindi"
                     if q.get("prompt_alt"):
@@ -1206,17 +1229,18 @@ class handler(BaseHTTPRequestHandler):
                         q_obj["solution_alt"] = q["solution_alt"]
                 qs_out.append(q_obj)
 
-            sections_out.append(
-                {
-                    "title": s["title"],
-                    "description": s.get("description", ""),
-                    "question_type": s["question_type"],
-                    "time_limit_seconds": s.get("time_limit_seconds", 0),
-                    "marks_per_question": s.get("marks_per_question", 1.0),
-                    "negative_marks": s.get("negative_marks", 0.0),
-                    "questions": qs_out,
-                }
-            )
+            sec_out = {
+                "title": s["title"],
+                "description": s.get("description", ""),
+                "question_type": s["question_type"],
+                "time_limit_seconds": s.get("time_limit_seconds", 0),
+                "marks_per_question": s.get("marks_per_question", 1.0),
+                "negative_marks": s.get("negative_marks", 0.0),
+                "questions": qs_out,
+            }
+            if (s.get("questions_to_serve") or 0) > 0:
+                sec_out["questions_to_serve"] = int(s["questions_to_serve"])
+            sections_out.append(sec_out)
 
         payload = {
             "exam": {
@@ -1242,6 +1266,90 @@ class handler(BaseHTTPRequestHandler):
             payload,
             extra_headers={"Content-Disposition": f'attachment; filename="{slug}.json"'},
         )
+
+    def _admin_clone_exam(self, conn, exam_id: int, admin_id: int) -> None:
+        src = get_exam_full(conn, exam_id, include_answers=True)
+        if not src:
+            return _json_response(self, 404, {"error": "Exam not found"})
+
+        now = utc_now_iso()
+        copy_title = f"{src['title']} (Copy)"
+        conn.execute(
+            """
+            INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, max_attempts, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                copy_title,
+                src.get("description", ""),
+                src["subject"],
+                src["scope"],
+                src["level"],
+                src["timing_mode"],
+                int(src.get("total_time_seconds") or 0),
+                src.get("target_category", "General"),
+                1 if src.get("randomize_questions", True) else 0,
+                1 if src.get("randomize_options", True) else 0,
+                int(src.get("max_attempts", 1)),
+                admin_id,
+                now,
+                now,
+            ),
+        )
+        new_eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+        q_insert_sql = """
+            INSERT INTO questions (section_id, exam_id, question_type, prompt, image_url, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        for idx, s in enumerate(src.get("sections", [])):
+            conn.execute(
+                """
+                INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks, questions_to_serve)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    new_eid,
+                    s["title"],
+                    s.get("description", ""),
+                    s["question_type"],
+                    idx,
+                    int(s.get("time_limit_seconds") or 0),
+                    float(s.get("marks_per_question") or 1.0),
+                    float(s.get("negative_marks") or 0.0),
+                    max(0, int(s.get("questions_to_serve") or 0)),
+                ),
+            )
+            new_sid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+            q_batch = []
+            for q in s.get("questions", []):
+                clean_opts = [{"id": o["id"], "text": o["text"]} for o in (q.get("options") or [])]
+                q_batch.append(
+                    (
+                        new_sid,
+                        new_eid,
+                        q["question_type"],
+                        q["prompt"],
+                        q.get("image_url", ""),
+                        json.dumps(clean_opts),
+                        json.dumps(q["correct_answer"]),
+                        q.get("marks"),
+                        q.get("negative_marks"),
+                        q.get("difficulty", "Medium"),
+                        q.get("topic", ""),
+                        q.get("solution", ""),
+                        q.get("secondary_language", ""),
+                        q.get("prompt_alt", ""),
+                        json.dumps(q.get("options_alt", [])),
+                        q.get("solution_alt", ""),
+                        now,
+                    )
+                )
+            if q_batch:
+                conn.executemany(q_insert_sql, q_batch)
+
+        conn.commit()
+        _json_response(self, 201, {"exam": get_exam_full(conn, new_eid, include_answers=True)})
 
     def _admin_create_exam(self, conn, body: dict, admin_id: int) -> None:
         title = str(body.get("title") or "").strip()
@@ -1274,8 +1382,8 @@ class handler(BaseHTTPRequestHandler):
                 raise ValueError(f"Invalid section question_type '{q_type}'")
             conn.execute(
                 """
-                INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks, questions_to_serve)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     eid,
@@ -1286,6 +1394,7 @@ class handler(BaseHTTPRequestHandler):
                     int(sec.get("time_limit_seconds") or 0),
                     float(sec.get("marks_per_question") or 1.0),
                     float(sec.get("negative_marks") or 0.0),
+                    max(0, int(sec.get("questions_to_serve") or 0)),
                 ),
             )
         conn.commit()
@@ -1331,8 +1440,8 @@ class handler(BaseHTTPRequestHandler):
         max_ord = conn.execute("SELECT COALESCE(MAX(order_index), -1) FROM sections WHERE exam_id = ?", (eid,)).fetchone()[0]
         conn.execute(
             """
-            INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks, questions_to_serve)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 eid,
@@ -1343,6 +1452,7 @@ class handler(BaseHTTPRequestHandler):
                 int(body.get("time_limit_seconds") or 0),
                 float(body.get("marks_per_question") or 1.0),
                 float(body.get("negative_marks") or 0.0),
+                max(0, int(body.get("questions_to_serve") or 0)),
             ),
         )
         conn.commit()
@@ -1357,10 +1467,12 @@ class handler(BaseHTTPRequestHandler):
             q_cnt = conn.execute("SELECT COUNT(*) FROM questions WHERE section_id = ?", (sid,)).fetchone()[0]
             if q_cnt > 0:
                 return _json_response(self, 400, {"error": "Cannot change question_type of a section that already contains questions. Delete questions first."})
+        cur_pool = int(sec["questions_to_serve"] or 0) if "questions_to_serve" in sec.keys() else 0
+        new_pool = max(0, int(body.get("questions_to_serve", cur_pool) or 0))
         conn.execute(
             """
             UPDATE sections
-            SET title=?, description=?, question_type=?, time_limit_seconds=?, marks_per_question=?, negative_marks=?, order_index=?
+            SET title=?, description=?, question_type=?, time_limit_seconds=?, marks_per_question=?, negative_marks=?, order_index=?, questions_to_serve=?
             WHERE id=?
             """,
             (
@@ -1371,6 +1483,7 @@ class handler(BaseHTTPRequestHandler):
                 float(body.get("marks_per_question", sec["marks_per_question"])),
                 float(body.get("negative_marks", sec["negative_marks"])),
                 int(body.get("order_index", sec["order_index"])),
+                new_pool,
                 sid,
             ),
         )
@@ -1403,17 +1516,19 @@ class handler(BaseHTTPRequestHandler):
         options_alt = normalize_alt_options(body.get("options_alt"), options, q_type)
         sec_lang = str(body.get("secondary_language") or ("Hindi" if (prompt_alt or options_alt) else "")).strip()
         solution_alt = str(body.get("solution_alt") or "").strip()
+        image_url = sanitize_image_url(body.get("image_url") or body.get("diagram_url") or "")
 
         conn.execute(
             """
-            INSERT INTO questions (section_id, exam_id, question_type, prompt, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO questions (section_id, exam_id, question_type, prompt, image_url, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 sid,
                 sec["exam_id"],
                 q_type,
                 prompt,
+                image_url,
                 json.dumps(options),
                 json.dumps(correct_ans),
                 marks,
@@ -1451,21 +1566,24 @@ class handler(BaseHTTPRequestHandler):
         cur_opts_alt = json.loads(q["options_alt_json"] or "[]") if "options_alt_json" in q_keys else []
         cur_sec_lang = q["secondary_language"] if "secondary_language" in q_keys else ""
         cur_sol_alt = q["solution_alt"] if "solution_alt" in q_keys else ""
+        cur_img_url = q["image_url"] if "image_url" in q_keys else ""
 
         prompt_alt = str(body.get("prompt_alt", cur_prompt_alt)).strip()
         raw_opts_alt = body.get("options_alt", cur_opts_alt)
         options_alt = normalize_alt_options(raw_opts_alt, options, q_type)
         sec_lang = str(body.get("secondary_language", cur_sec_lang)).strip() or ("Hindi" if (prompt_alt or options_alt) else "")
         solution_alt = str(body.get("solution_alt", cur_sol_alt)).strip()
+        image_url = sanitize_image_url(body.get("image_url", cur_img_url))
 
         conn.execute(
             """
             UPDATE questions
-            SET prompt=?, options_json=?, correct_answer_json=?, marks=?, negative_marks=?, difficulty=?, topic=?, solution=?, secondary_language=?, prompt_alt=?, options_alt_json=?, solution_alt=?
+            SET prompt=?, image_url=?, options_json=?, correct_answer_json=?, marks=?, negative_marks=?, difficulty=?, topic=?, solution=?, secondary_language=?, prompt_alt=?, options_alt_json=?, solution_alt=?
             WHERE id=?
             """,
             (
                 prompt,
+                image_url,
                 json.dumps(options),
                 json.dumps(correct_ans),
                 marks,
@@ -1527,33 +1645,37 @@ class handler(BaseHTTPRequestHandler):
         if not commit:
             return _json_response(self, 200, {"preview": parsed})
 
-        # Commit to SQLite
+        # Commit to DB in batched executemany writes
+        q_insert_sql = """
+            INSERT INTO questions (section_id, exam_id, question_type, prompt, image_url, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        now = utc_now_iso()
         if parsed["mode"] == "questions_only":
-            for q in parsed["questions"]:
-                conn.execute(
-                    """
-                    INSERT INTO questions (section_id, exam_id, question_type, prompt, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        target_sec["id"],
-                        target_sec["exam_id"],
-                        q["question_type"],
-                        q["prompt"],
-                        json.dumps(q["options"]),
-                        json.dumps(q["correct_answer"]),
-                        q["marks"],
-                        q["negative_marks"],
-                        q["difficulty"],
-                        q["topic"],
-                        q["solution"],
-                        q.get("secondary_language", ""),
-                        q.get("prompt_alt", ""),
-                        json.dumps(q.get("options_alt", [])),
-                        q.get("solution_alt", ""),
-                        utc_now_iso(),
-                    ),
+            q_batch = [
+                (
+                    target_sec["id"],
+                    target_sec["exam_id"],
+                    q["question_type"],
+                    q["prompt"],
+                    q.get("image_url", ""),
+                    json.dumps(q["options"]),
+                    json.dumps(q["correct_answer"]),
+                    q["marks"],
+                    q["negative_marks"],
+                    q["difficulty"],
+                    q["topic"],
+                    q["solution"],
+                    q.get("secondary_language", ""),
+                    q.get("prompt_alt", ""),
+                    json.dumps(q.get("options_alt", [])),
+                    q.get("solution_alt", ""),
+                    now,
                 )
+                for q in parsed["questions"]
+            ]
+            if q_batch:
+                conn.executemany(q_insert_sql, q_batch)
             conn.commit()
             recalculate_exam_attempts(conn, target_sec["exam_id"])
             return _json_response(self, 201, {"inserted_questions": len(parsed["questions"]), "exam": get_exam_full(conn, target_sec["exam_id"], include_answers=True)})
@@ -1567,7 +1689,6 @@ class handler(BaseHTTPRequestHandler):
             if exam_meta_override.get("status") not in (None, ""):
                 em["status"] = normalize_exam_status(exam_meta_override["status"])
 
-        now = utc_now_iso()
         conn.execute(
             """
             INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, created_by, created_at, updated_at)
@@ -1595,38 +1716,47 @@ class handler(BaseHTTPRequestHandler):
         for idx, s in enumerate(parsed["sections"]):
             conn.execute(
                 """
-                INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO sections (exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks, questions_to_serve)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (eid, s["title"], s["description"], s["question_type"], idx, s["time_limit_seconds"], s["marks_per_question"], s["negative_marks"]),
+                (
+                    eid,
+                    s["title"],
+                    s["description"],
+                    s["question_type"],
+                    idx,
+                    s["time_limit_seconds"],
+                    s["marks_per_question"],
+                    s["negative_marks"],
+                    max(0, int(s.get("questions_to_serve") or 0)),
+                ),
             )
             sid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-            for q in s["questions"]:
-                conn.execute(
-                    """
-                    INSERT INTO questions (section_id, exam_id, question_type, prompt, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        sid,
-                        eid,
-                        q["question_type"],
-                        q["prompt"],
-                        json.dumps(q["options"]),
-                        json.dumps(q["correct_answer"]),
-                        q["marks"],
-                        q["negative_marks"],
-                        q["difficulty"],
-                        q["topic"],
-                        q["solution"],
-                        q.get("secondary_language", ""),
-                        q.get("prompt_alt", ""),
-                        json.dumps(q.get("options_alt", [])),
-                        q.get("solution_alt", ""),
-                        now,
-                    ),
+            q_batch = [
+                (
+                    sid,
+                    eid,
+                    q["question_type"],
+                    q["prompt"],
+                    q.get("image_url", ""),
+                    json.dumps(q["options"]),
+                    json.dumps(q["correct_answer"]),
+                    q["marks"],
+                    q["negative_marks"],
+                    q["difficulty"],
+                    q["topic"],
+                    q["solution"],
+                    q.get("secondary_language", ""),
+                    q.get("prompt_alt", ""),
+                    json.dumps(q.get("options_alt", [])),
+                    q.get("solution_alt", ""),
+                    now,
                 )
-                total_qs += 1
+                for q in s["questions"]
+            ]
+            if q_batch:
+                conn.executemany(q_insert_sql, q_batch)
+                total_qs += len(q_batch)
         conn.commit()
         _json_response(self, 201, {"created_exam_id": eid, "inserted_questions": total_qs, "exam": get_exam_full(conn, eid, include_answers=True)})
 

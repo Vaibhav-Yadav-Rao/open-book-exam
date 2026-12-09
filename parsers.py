@@ -140,6 +140,35 @@ def normalize_correct_answer(raw_ans, q_type: str, options: list[dict], toleranc
     raise FormatValidationError(f"Unsupported question type: {q_type}")
 
 
+_SAFE_IMAGE_DATA_RE = re.compile(
+    r"^data:image/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$",
+    re.IGNORECASE,
+)
+
+
+def sanitize_image_url(raw_url: str | None) -> str:
+    """Validate optional diagram/image URLs (http(s), local /path, or raster base64 data URI)."""
+    val = str(raw_url or "").strip()
+    if not val:
+        return ""
+    if any(ch in val for ch in ("<", ">", '"', "'", "\n", "\r")):
+        raise FormatValidationError("Image URL contains disallowed characters.")
+    lower = val.lower()
+    if lower.startswith(("javascript:", "vbscript:")):
+        raise FormatValidationError("Disallowed image URL scheme.")
+    if lower.startswith("data:"):
+        if len(val) > 600_000:
+            raise FormatValidationError("Embedded image data URL exceeds 600KB limit.")
+        if not _SAFE_IMAGE_DATA_RE.match(val):
+            raise FormatValidationError("Only base64 PNG, JPEG, GIF, or WebP data URIs are allowed.")
+        return re.sub(r"\s+", "", val)
+    if lower.startswith(("https://", "http://")):
+        return val
+    if val.startswith("/") and not val.startswith("//"):
+        return val
+    raise FormatValidationError("Image URL must start with https://, http://, /, or a safe base64 image URI.")
+
+
 def _validate_question_dict(q: dict, expected_type: str | None = None) -> dict:
     q_type = str(q.get("question_type") or expected_type or "").strip().lower()
     if q_type not in VALID_TYPES:
@@ -173,6 +202,7 @@ def _validate_question_dict(q: dict, expected_type: str | None = None) -> dict:
         or ("Hindi" if (prompt_alt or options_alt) else "")
     ).strip()
     solution_alt = str(q.get("solution_alt") or q.get("solution_hi") or "").strip()
+    image_url = sanitize_image_url(q.get("image_url") or q.get("diagram_url") or "")
 
     return {
         "question_type": q_type,
@@ -184,6 +214,7 @@ def _validate_question_dict(q: dict, expected_type: str | None = None) -> dict:
         "difficulty": str(q.get("difficulty") or "Medium").strip() or "Medium",
         "topic": str(q.get("topic") or "").strip(),
         "solution": str(q.get("solution") or "").strip(),
+        "image_url": image_url,
         "secondary_language": secondary_language,
         "prompt_alt": prompt_alt,
         "options_alt": options_alt,
@@ -272,6 +303,7 @@ def parse_json_payload(raw_text: str, default_section_type: str | None = None) -
                 "time_limit_seconds": int(s.get("time_limit_seconds") or 0),
                 "marks_per_question": marks_pq,
                 "negative_marks": neg_pq,
+                "questions_to_serve": max(0, int(s.get("questions_to_serve") or 0)),
                 "questions": qs,
             }
         )
@@ -323,6 +355,7 @@ def parse_csv_payload(raw_text: str, default_section_type: str | None = None, ex
             "difficulty": row.get("difficulty") or "Medium",
             "topic": row.get("topic") or "",
             "solution": row.get("solution") or "",
+            "image_url": row.get("image_url") or row.get("diagram_url") or "",
             "secondary_language": row.get("secondary_language") or row.get("alt_language") or "",
             "prompt_alt": row.get("prompt_alt") or row.get("prompt_hi") or "",
             "options_alt": raw_options_alt,
@@ -337,6 +370,7 @@ def parse_csv_payload(raw_text: str, default_section_type: str | None = None, ex
                 "time_limit_seconds": int(row["section_time_sec"]) if row.get("section_time_sec") else 0,
                 "marks_per_question": float(row["marks"]) if row.get("marks") else 1.0,
                 "negative_marks": float(row["negative_marks"]) if row.get("negative_marks") else 0.0,
+                "questions_to_serve": max(0, int(row["questions_to_serve"])) if row.get("questions_to_serve") else 0,
                 "questions": [],
             }
         else:
@@ -427,6 +461,7 @@ def parse_txt_payload(raw_text: str, default_section_type: str | None = None) ->
                 "time_limit_seconds": 0,
                 "marks_per_question": 1.0,
                 "negative_marks": 0.0,
+                "questions_to_serve": 0,
                 "questions": [],
             }
             sections.append(cur_sec)
@@ -493,6 +528,8 @@ def parse_txt_payload(raw_text: str, default_section_type: str | None = None) ->
                     cur_sec["marks_per_question"] = float(val or 1.0)
                 elif key == "NEGATIVE":
                     cur_sec["negative_marks"] = float(val or 0.0)
+                elif key in ("POOL_COUNT", "QUESTIONS_TO_SERVE"):
+                    cur_sec["questions_to_serve"] = max(0, int(val or 0))
                 continue
 
             if mode == "QUESTION" and cur_q is not None:
@@ -526,6 +563,8 @@ def parse_txt_payload(raw_text: str, default_section_type: str | None = None) ->
                 elif key in ("SOLUTION_ALT", "SOLUTION_HI"):
                     cur_q["solution_alt"] = val
                     last_multiline_key = "solution_alt"
+                elif key in ("IMAGE", "IMAGE_URL", "DIAGRAM"):
+                    cur_q["image_url"] = val
                 continue
 
         # Continuation line for multiline PROMPT / SOLUTION / DESCRIPTION

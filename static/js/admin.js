@@ -257,6 +257,7 @@ async function renderAdminExams() {
           <td>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn btn-outline btn-sm" onclick="openExamBuilder(${ex.id})">Builder / Edit</button>
+              <button class="btn btn-ghost btn-sm" onclick="cloneExam(${ex.id})" title="Duplicate this exam as Unpublished Draft">Clone</button>
               <button class="btn btn-ghost btn-sm" onclick="downloadExamJson(${ex.id})" title="Download Question Paper as JSON">JSON &darr;</button>
               <button class="btn btn-ghost btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Limits</button>
               ${
@@ -287,7 +288,7 @@ async function renderAdminExams() {
           </p>
         </div>
         <div style="display:flex; gap:8px;">
-          <button class="btn btn-outline" onclick="loadAdminDashboard('import')">Import JSON / CSV / TXT</button>
+          <button class="btn btn-outline" onclick="loadAdminDashboard('import')">Import JSON</button>
           <button class="btn btn-primary" onclick="openCreateExamModal()">+ Create New Exam</button>
         </div>
       </div>
@@ -459,6 +460,17 @@ async function openExamBuilder(examId) {
   await renderAdminExams();
 }
 
+async function cloneExam(examId) {
+  try {
+    const res = await apiRequest("POST", `/api/admin/exams/${examId}/clone`, {});
+    AdminState.editingExamId = res.exam.id;
+    showToast(`Cloned exam as "${res.exam.title}" (Unpublished).`, "success");
+    await renderAdminExams();
+  } catch (err) {
+    showToast(err.message || "Unable to clone exam.", "error");
+  }
+}
+
 async function downloadExamJson(examId) {
   try {
     const payload = await apiRequest("GET", `/api/admin/exams/${examId}/export`);
@@ -490,6 +502,7 @@ function renderAdminExamBuilder(ex) {
             <span class="badge badge-emerald">+${s.marks_per_question} Marks</span>
             <span class="badge badge-rose">-${s.negative_marks} Neg</span>
             <span class="badge badge-slate">${s.time_limit_seconds > 0 ? formatReadableTime(s.time_limit_seconds) : "Unrestricted"}</span>
+            ${(s.questions_to_serve || 0) > 0 ? `<span class="badge badge-amber">Random Pool: Serves ${s.questions_to_serve} of ${s.pool_total_questions ?? s.questions.length}</span>` : ""}
           </div>
           <div class="muted" style="font-size:0.82rem">${escapeHtml(s.description || "No section notes")}</div>
         </div>
@@ -511,7 +524,7 @@ function renderAdminExamBuilder(ex) {
                   <tr>
                     <td class="mono">${idx + 1}</td>
                     <td>
-                      <div style="max-width:480px">${escapeHtml(q.prompt)}</div>
+                      <div style="max-width:480px">${renderRichContent(q.prompt, q.image_url || "")}</div>
                       <div class="muted" style="font-size:0.75rem">${escapeHtml(q.topic || "")} ${q.difficulty ? `• ${escapeHtml(q.difficulty)}` : ""}</div>
                     </td>
                     <td class="mono">${escapeHtml(
@@ -544,6 +557,7 @@ function renderAdminExamBuilder(ex) {
     <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <button class="btn btn-ghost btn-sm" onclick="AdminState.editingExamId=null; renderAdminExams();">&larr; Back to All Exams</button>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-outline btn-sm" onclick="cloneExam(${ex.id})">Clone Exam</button>
         <button class="btn btn-outline btn-sm" onclick="downloadExamJson(${ex.id})">Download JSON</button>
         <button class="btn btn-outline btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Attempt Limits (${ex.max_attempts === 0 ? "∞" : ex.max_attempts})</button>
         ${
@@ -816,7 +830,7 @@ function openAddSectionModal(examId) {
           <input type="number" min="0" class="input-ctrl w-full" id="as-time" value="300" />
         </div>
       </div>
-      <div class="form-grid-2">
+      <div class="form-grid-3">
         <div class="form-group">
           <label>Marks per Correct Question</label>
           <input type="number" step="0.25" min="0.25" class="input-ctrl w-full" id="as-marks" value="4" />
@@ -824,6 +838,10 @@ function openAddSectionModal(examId) {
         <div class="form-group">
           <label>Negative Marks on Wrong Answer (0 = None)</label>
           <input type="number" step="0.25" min="0" class="input-ctrl w-full" id="as-neg" value="1" />
+        </div>
+        <div class="form-group">
+          <label>Random Pool Size (0 = Serve All)</label>
+          <input type="number" min="0" class="input-ctrl w-full mono" id="as-pool" value="0" />
         </div>
       </div>
       <button class="btn btn-primary w-full" type="submit">Create Section</button>
@@ -841,6 +859,7 @@ async function submitAddSection(e, examId) {
       time_limit_seconds: Number(document.getElementById("as-time").value) || 0,
       marks_per_question: Number(document.getElementById("as-marks").value) || 1,
       negative_marks: Number(document.getElementById("as-neg").value) || 0,
+      questions_to_serve: Math.max(0, Number(document.getElementById("as-pool")?.value) || 0),
     });
     closeGenericModal();
     showToast("Section added!", "success");
@@ -859,8 +878,9 @@ function openEditSectionModal(secId, examId) {
     <form onsubmit="submitEditSection(event, ${secId})">
       <div class="form-group"><label>Title</label><input class="input-ctrl w-full" id="es-title" value="${escapeHtml(sec.title)}" required /></div>
       <div class="form-group"><label>Description</label><input class="input-ctrl w-full" id="es-desc" value="${escapeHtml(sec.description)}" /></div>
-      <div class="form-grid-3">
+      <div class="form-grid-2">
         <div class="form-group"><label>Time Limit (sec)</label><input type="number" min="0" class="input-ctrl w-full" id="es-time" value="${sec.time_limit_seconds}" /></div>
+        <div class="form-group"><label>Random Pool Size (0 = All)</label><input type="number" min="0" class="input-ctrl w-full mono" id="es-pool" value="${sec.questions_to_serve || 0}" /></div>
         <div class="form-group"><label>Marks/Q</label><input type="number" step="0.25" min="0.25" class="input-ctrl w-full" id="es-marks" value="${sec.marks_per_question}" /></div>
         <div class="form-group"><label>Negative Marks</label><input type="number" step="0.25" min="0" class="input-ctrl w-full" id="es-neg" value="${sec.negative_marks}" /></div>
       </div>
@@ -878,6 +898,7 @@ async function submitEditSection(e, secId) {
       time_limit_seconds: Number(document.getElementById("es-time").value) || 0,
       marks_per_question: Number(document.getElementById("es-marks").value) || 1,
       negative_marks: Number(document.getElementById("es-neg").value) || 0,
+      questions_to_serve: Math.max(0, Number(document.getElementById("es-pool")?.value) || 0),
     });
     closeGenericModal();
     showToast("Section updated!", "success");
@@ -902,6 +923,72 @@ async function deleteSection(secId) {
   } catch (err) {
     showToast(err.message, "error");
   }
+}
+
+function renderQuestionDiagramFieldHtml(prefix, currentUrl = "") {
+  const safe = sanitizeClientImageUrl(currentUrl);
+  const inputId = `${prefix}-image-url`;
+  const previewId = `${prefix}-image-preview`;
+  return `
+    <div class="glass-card mb-12" style="padding:12px;">
+      <label style="display:block; font-weight:600; font-size:0.84rem; margin-bottom:6px;">
+        Optional Diagram / Image (URL or PNG/JPG/WebP Upload &le; 420KB)
+      </label>
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+        <input class="input-ctrl" style="flex:1 1 220px;" id="${inputId}" value="${escapeHtml(currentUrl || "")}"
+               placeholder="https://... or upload image file" oninput="updateQuestionDiagramPreview('${inputId}', '${previewId}')" />
+        <label class="btn btn-outline btn-sm" style="cursor:pointer; margin:0;">
+          Upload Image
+          <input type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
+                 onchange="onQuestionDiagramUpload(this, '${inputId}', '${previewId}')" />
+        </label>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="clearQuestionDiagram('${inputId}', '${previewId}')">Clear</button>
+      </div>
+      <div id="${previewId}" style="margin-top:8px;">
+        ${safe ? `<img class="q-diagram-img" src="${escapeHtml(safe)}" alt="Diagram preview" style="max-height:150px;" />` : ""}
+      </div>
+      <div class="muted" style="font-size:0.75rem; margin-top:4px;">
+        Rich Formatting Tip: Use <code>$x^2 + \\frac{1}{2}$</code> for math formulas and <code>\`\`\`python ... \`\`\`</code> for code blocks.
+      </div>
+    </div>
+  `;
+}
+
+function updateQuestionDiagramPreview(inputId, previewId) {
+  const val = document.getElementById(inputId)?.value || "";
+  const previewEl = document.getElementById(previewId);
+  if (!previewEl) return;
+  const safe = sanitizeClientImageUrl(val);
+  previewEl.innerHTML = safe
+    ? `<img class="q-diagram-img" src="${escapeHtml(safe)}" alt="Diagram preview" style="max-height:150px;" />`
+    : val.trim()
+    ? `<span class="muted" style="font-size:0.78rem; color:var(--rose);">Unsupported or unsafe image URL. Use https://, http://, /, or PNG/JPG/GIF/WebP base64.</span>`
+    : "";
+}
+
+function clearQuestionDiagram(inputId, previewId) {
+  const el = document.getElementById(inputId);
+  if (el) el.value = "";
+  updateQuestionDiagramPreview(inputId, previewId);
+}
+
+function onQuestionDiagramUpload(fileInput, inputId, previewId) {
+  const file = fileInput.files?.[0];
+  if (!file) return;
+  if (file.size > 430 * 1024) {
+    showToast("Image file is too large (max 420 KB).", "error");
+    fileInput.value = "";
+    return;
+  }
+  const reader = new FileReader();
+  reader.onload = (ev) => {
+    const urlInput = document.getElementById(inputId);
+    if (urlInput) {
+      urlInput.value = String(ev.target?.result || "");
+      updateQuestionDiagramPreview(inputId, previewId);
+    }
+  };
+  reader.readAsDataURL(file);
 }
 
 function openAddQuestionModal(secId) {
@@ -970,6 +1057,7 @@ function openAddQuestionModal(secId) {
         <label>Question Prompt (English / Primary)</label>
         <textarea class="input-ctrl w-full" id="aq-prompt" rows="3" required></textarea>
       </div>
+      ${renderQuestionDiagramFieldHtml("aq", "")}
       ${fieldsHtml}
 
       <div class="glass-card mb-12" style="padding:14px;">
@@ -1018,6 +1106,7 @@ async function submitAddQuestion(e, secId, qType) {
     const payload = {
       question_type: qType,
       prompt: document.getElementById("aq-prompt").value,
+      image_url: document.getElementById("aq-image-url")?.value?.trim() || "",
       options,
       secondary_language: (promptAlt || optionsAlt.length) ? (document.getElementById("aq-sec-lang")?.value?.trim() || "Hindi") : "",
       prompt_alt: promptAlt,
@@ -1132,6 +1221,7 @@ function openEditQuestionModal(qId, examId) {
         <label>Question Prompt (English / Primary)</label>
         <textarea class="input-ctrl w-full" id="eq-prompt" rows="3" required>${escapeHtml(q.prompt)}</textarea>
       </div>
+      ${renderQuestionDiagramFieldHtml("eq", q.image_url || "")}
       ${fieldsHtml}
 
       <div class="glass-card mb-12" style="padding:14px;">
@@ -1186,6 +1276,7 @@ async function submitEditQuestion(e, qId, qType) {
     const negRaw = document.getElementById("eq-neg").value.trim();
     await apiRequest("PUT", `/api/admin/questions/${qId}`, {
       prompt: document.getElementById("eq-prompt").value,
+      image_url: document.getElementById("eq-image-url")?.value?.trim() || "",
       options,
       secondary_language: (promptAlt || optionsAlt.length) ? (document.getElementById("eq-sec-lang")?.value?.trim() || "Hindi") : "",
       prompt_alt: promptAlt,
@@ -1228,18 +1319,20 @@ const SAMPLE_TEMPLATES = {
       "negative_marks": 1,
       "questions": [
         {
-          "prompt": "What particle mediates the electromagnetic interaction?",
+          "prompt": "What particle mediates the electromagnetic interaction? Consider $\\\\alpha = \\\\frac{e^2}{4\\\\pi\\\\varepsilon_0 \\\\hbar c}$.",
           "secondary_language": "Hindi",
           "prompt_alt": "विद्युतचुंबकीय अन्योन्यक्रिया (electromagnetic interaction) का माध्यम कौन-सा कण है?",
+          "image_url": "",
           "options": ["Gluon", "Photon", "Boson W", "Graviton"],
-          "options_alt": ["ग्लूऑन (Gluon)", "फोटॉन (Photon)", "W बोसॉन (Boson W)", "ग्रेविटॉन (Graviton)"],
+          "options_alt": ["ग्लूऑन (Gluon)", "फोटॉन (Photon)", "W बोसॉन (Graviton)", "ग्रेविटॉन (Graviton)"],
           "correct_answer": "B",
           "difficulty": "Easy",
           "topic": "QED",
           "solution": "The photon is the gauge boson of electromagnetism.",
           "solution_alt": "फोटॉन विद्युतचुंबकीय बल का वाहक गेज बोसॉन है।"
         }
-      ]
+      ],
+      "questions_to_serve": 0
     },
     {
       "title": "Section B: Calculations",
@@ -1260,64 +1353,7 @@ const SAMPLE_TEMPLATES = {
       ]
     }
   ]
-}`,
-  csv: `section_title,question_type,section_time_sec,marks,negative_marks,secondary_language,prompt,prompt_alt,option_a,option_b,option_c,option_d,option_a_alt,option_b_alt,option_c_alt,option_d_alt,correct_answer,tolerance,difficulty,topic,solution
-Section A: Networking,single_choice,300,4,1,Hindi,"Which protocol operates at Layer 4 and provides reliable ordered delivery?","कौन-सा प्रोटोकॉल लेयर 4 पर कार्य करता है और विश्वसनीय डिलीवरी देता है?",IP,UDP,TCP,ICMP,आईपी (IP),यूडीपी (UDP),टीसीपी (TCP),आईसीएमपी (ICMP),C,,Easy,Transport Layer,"TCP uses sequence numbers and ACKs for reliable delivery."
-Section B: Multi-Select Security,multi_choice,300,5,1.5,Hindi,"Which of the following are asymmetric encryption algorithms?","निम्नलिखित में से कौन-से असममित एन्क्रिप्शन एल्गोरिदम हैं?",RSA,AES,ECC,ChaCha20,आरएसए (RSA),एईएस (AES),ईसीसी (ECC),चाचा20 (ChaCha20),A|C,,Medium,Cryptography,"RSA and ECC are asymmetric; AES and ChaCha20 are symmetric."
-Section C: Subnetting,numerical,240,4,0,Hindi,"How many usable host addresses exist in a /26 IPv4 subnet?","एक /26 IPv4 सबनेट में कितने उपयोग योग्य होस्ट पते होते हैं?",,,,,,,,,62,0,Medium,IPv4,"2^(32-26) - 2 = 64 - 2 = 62 usable hosts."
-Section D: Terminology,one_word,180,3,0,,"What one-word term describes converting plaintext into ciphertext?",,,,,,,,,,encryption,,Easy,Security,"Encryption transforms plaintext into ciphertext."
-Section E: Rapid Check,true_false,120,2,0.5,Hindi,"HTTPS encrypts HTTP traffic using TLS.","HTTPS, TLS का उपयोग करके HTTP ट्रैफ़िक को एन्क्रिप्ट करता है।",,,,,,,,,True,,Easy,Web Security,"HTTPS layers HTTP over TLS."`,
-  txt: `[EXAM]
-TITLE: AI & Machine Learning Bilingual Checkpoint
-SUBJECT: Computer Science
-TARGET_CATEGORY: General
-SCOPE: Chapter
-LEVEL: Advance
-TIMING_MODE: per_section
-STATUS: draft
-DESCRIPTION: Multi-section bilingual assessment imported from Structured TXT markup.
-
-[SECTION]
-TITLE: Section 1 - Neural Architectures
-TYPE: single_choice
-TIME_LIMIT: 300
-MARKS: 4
-NEGATIVE: 1
-
-[QUESTION]
-PROMPT: Which mechanism enables Transformers to weigh relevance across all input tokens in parallel?
-ALT_LANG: Hindi
-PROMPT_ALT: कौन-सी तकनीक ट्रांसफॉर्मर को सभी इनपुट टोकनों के बीच समानांतर संबंध आंकने में सक्षम बनाती है?
-A) Max Pooling
-B) Self-Attention
-C) Recurrent Gating
-D) Batch Normalization
-A_ALT) मैक्स पूलिंग (Max Pooling)
-B_ALT) सेल्फ-अटेंशन (Self-Attention)
-C_ALT) रिकरंट गेटिंग (Recurrent Gating)
-D_ALT) बैच नॉर्मलाइजेशन (Batch Normalization)
-ANSWER: B
-DIFFICULTY: Medium
-TOPIC: Transformers
-SOLUTION: Self-attention computes pairwise token affinities across the entire sequence simultaneously.
-SOLUTION_ALT: सेल्फ-अटेंशन पूरे अनुक्रम में सभी टोकनों के बीच एक साथ संबंध की गणना करता है।
-
-[SECTION]
-TITLE: Section 2 - Optimization Math
-TYPE: numerical
-TIME_LIMIT: 240
-MARKS: 5
-NEGATIVE: 0
-
-[QUESTION]
-PROMPT: If a binary classifier achieves 80 TP and 20 FP, what is its Precision (0 to 1)?
-ALT_LANG: Hindi
-PROMPT_ALT: यदि किसी बाइनरी क्लासिफायर के 80 TP और 20 FP हैं, तो उसकी प्रिसीजन (0 से 1) क्या होगी?
-ANSWER: 0.8
-TOLERANCE: 0.01
-DIFFICULTY: Easy
-TOPIC: Evaluation Metrics
-SOLUTION: Precision = TP / (TP + FP) = 80 / 100 = 0.8.`
+}`
 };
 
 async function renderAdminImport() {
@@ -1336,32 +1372,32 @@ async function renderAdminImport() {
   document.getElementById("admin-content").innerHTML = `
     <div class="form-grid-2">
       <div class="glass-card">
-        <h3 style="margin:0 0 12px">Bulk Import Studio (JSON / CSV / TXT)</h3>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+          <h3 style="margin:0">Bulk Import Studio (JSON)</h3>
+          <span class="badge badge-cyan">JSON Standard Only</span>
+        </div>
         <div class="form-grid-2">
           <div class="form-group">
             <label>Format</label>
-            <select class="input-ctrl w-full" id="imp-format" onchange="onImportFormatChange()">
-              <option value="json">JSON (.json)</option>
-              <option value="csv">CSV (.csv)</option>
-              <option value="txt">Structured Text (.txt)</option>
-            </select>
+            <input type="text" class="input-ctrl w-full mono" value="JSON (.json)" readonly />
+            <input type="hidden" id="imp-format" value="json" />
           </div>
           <div class="form-group">
             <label>Import Target</label>
             <select class="input-ctrl w-full" id="imp-target-sec">
-              <option value="">Create Brand New Exam (from payload)</option>
+              <option value="">Create Brand New Exam (from JSON)</option>
               ${secOptions}
             </select>
           </div>
         </div>
 
         <div class="form-group">
-          <label>Upload File OR Paste Content Below</label>
+          <label>Upload <code>.json</code> File OR Paste JSON Payload Below</label>
           <div style="display:flex; gap:10px; flex-wrap:wrap; margin-bottom:10px;">
-            <input type="file" id="imp-file" accept=".json,.csv,.txt" class="input-ctrl" onchange="handleImportFileUpload(event)" />
-            <button class="btn btn-outline btn-sm" type="button" onclick="loadImportSample()">Load Sample Template</button>
+            <input type="file" id="imp-file" accept=".json,application/json" class="input-ctrl" onchange="handleImportFileUpload(event)" />
+            <button class="btn btn-outline btn-sm" type="button" onclick="loadImportSample()">Load JSON Template</button>
           </div>
-          <textarea class="input-ctrl w-full mono" id="imp-content" rows="15" placeholder="Paste JSON, CSV, or Structured TXT here..."></textarea>
+          <textarea class="input-ctrl w-full mono" id="imp-content" rows="16" placeholder="Paste structured JSON exam or question array here..."></textarea>
         </div>
 
         <div style="display:flex; gap:10px; flex-wrap:wrap;">
@@ -1372,56 +1408,45 @@ async function renderAdminImport() {
       </div>
 
       <div class="glass-card">
-        <h3 style="margin:0 0 10px">Standardized Format Specifications</h3>
-        <p class="muted" style="font-size:0.86rem">Download official templates or inspect the required schema for all 5 question types and metadata:</p>
+        <h3 style="margin:0 0 10px">Standardized JSON Schema &amp; Rich Objects</h3>
+        <p class="muted" style="font-size:0.86rem">
+          JSON is the sole bulk import format because it safely supports nested exam/section structures, embedded base64 diagram images, multi-line code blocks, LaTeX math formulas, and bilingual translations without delimiter corruption.
+        </p>
         <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:16px;">
           <a class="btn btn-ghost btn-sm" href="/samples/sample_exam.json" download>Download sample_exam.json</a>
-          <a class="btn btn-ghost btn-sm" href="/samples/sample_questions.csv" download>Download sample_questions.csv</a>
-          <a class="btn btn-ghost btn-sm" href="/samples/sample_exam.txt" download>Download sample_exam.txt</a>
         </div>
 
         <div class="demo-hint mb-12" style="margin-top:0">
           <strong>Supported Question Types (<code>question_type</code>):</strong><br/>
           <code>single_choice</code> (answer: <code>"B"</code>)<br/>
-          <code>multi_choice</code> (answer: <code>["A","C"]</code> or <code>"A|C"</code>)<br/>
-          <code>numerical</code> (answer: <code>{"value": 2.5, "tolerance": 0.05}</code> or <code>2.5</code>)<br/>
-          <code>one_word</code> (answer: <code>["recursion"]</code> or <code>"qubit|qbit"</code>)<br/>
+          <code>multi_choice</code> (answer: <code>["A","C"]</code>)<br/>
+          <code>numerical</code> (answer: <code>{"value": 2.5, "tolerance": 0.05}</code>)<br/>
+          <code>one_word</code> (answer: <code>["recursion"]</code>)<br/>
           <code>true_false</code> (answer: <code>"True"</code> or <code>"False"</code>)
         </div>
 
-        <h4 style="margin:12px 0 6px">TXT Markup Quick Reference</h4>
-        <pre class="code-block">[EXAM]
-TITLE: Exam Title
-SUBJECT: Physics
-SCOPE: Chapter | Unit | Complete Test
-LEVEL: Basic | Advance
-TIMING_MODE: per_section | overall | unrestricted
-STATUS: draft | live | over
-
-[SECTION]
-TITLE: Section A
-TYPE: single_choice
-TIME_LIMIT: 300
-MARKS: 4
-NEGATIVE: 1
-
-[QUESTION]
-PROMPT: Question text...
-ALT_LANG: Hindi
-PROMPT_ALT: वैकल्पिक हिन्दी प्रश्न...
-A) Option 1
-B) Option 2
-A_ALT) विकल्प 1
-B_ALT) विकल्प 2
-ANSWER: B
-DIFFICULTY: Medium
-TOPIC: Kinematics
-SOLUTION: Explanation...</pre>
+        <h4 style="margin:12px 0 6px">Rich Question &amp; Section Fields</h4>
+        <pre class="code-block">{
+  "title": "Section A",
+  "question_type": "single_choice",
+  "questions_to_serve": 10,
+  "questions": [
+    {
+      "prompt": "Evaluate $\\\\\\\\frac{4}{2}$:\\\\n\`\`\`python\\\\nprint(2)\\\\n\`\`\`",
+      "image_url": "https://... or data:image/png;base64,...",
+      "options": ["1", "2", "3", "4"],
+      "correct_answer": "B",
+      "secondary_language": "Hindi",
+      "prompt_alt": "वैकल्पिक हिन्दी प्रश्न...",
+      "options_alt": ["1", "2", "3", "4"]
+    }
+  ]
+}</pre>
         <div class="demo-hint" style="margin-top:10px; font-size:0.8rem;">
-          <strong>Bilingual Bulk Support:</strong><br/>
-          &bull; <strong>JSON:</strong> Add <code>"secondary_language": "Hindi"</code>, <code>"prompt_alt"</code>, <code>"options_alt": ["...", "..."]</code>.<br/>
-          &bull; <strong>CSV:</strong> Add columns <code>secondary_language, prompt_alt, option_a_alt, option_b_alt, option_c_alt, option_d_alt</code>.<br/>
-          &bull; <strong>TXT:</strong> Add <code>ALT_LANG: Hindi</code>, <code>PROMPT_ALT: ...</code>, <code>A_ALT) ...</code>.
+          <strong>Rich Formatting Tips:</strong><br/>
+          &bull; <strong>Math:</strong> Wrap inline math in <code>$x^2 + \\frac{1}{2}$</code> or block math in <code>$$...$$</code>.<br/>
+          &bull; <strong>Code Blocks:</strong> Use fenced blocks <code>\`\`\`python ... \`\`\`</code> or inline <code>\`code\`</code>.<br/>
+          &bull; <strong>Diagrams:</strong> Provide <code>"image_url"</code> with <code>https://</code>, <code>/path</code>, or base64 PNG/JPEG/GIF/WebP (up to 600 KB).
         </div>
       </div>
     </div>
@@ -1429,22 +1454,18 @@ SOLUTION: Explanation...</pre>
   loadImportSample();
 }
 
-function onImportFormatChange() {
-  loadImportSample();
-}
-
 function loadImportSample() {
-  const fmt = document.getElementById("imp-format")?.value || "json";
   const ta = document.getElementById("imp-content");
-  if (ta) ta.value = SAMPLE_TEMPLATES[fmt] || "";
+  if (ta) ta.value = SAMPLE_TEMPLATES.json || "";
 }
 
 function handleImportFileUpload(ev) {
   const file = ev.target.files?.[0];
   if (!file) return;
-  const ext = file.name.split(".").pop().toLowerCase();
-  if (["json", "csv", "txt"].includes(ext)) {
-    document.getElementById("imp-format").value = ext;
+  if (!file.name.toLowerCase().endsWith(".json")) {
+    showToast("Please select a .json file for Bulk Import.", "error");
+    ev.target.value = "";
+    return;
   }
   const reader = new FileReader();
   reader.onload = (e) => {
@@ -1455,7 +1476,7 @@ function handleImportFileUpload(ev) {
 }
 
 async function previewBulkImport() {
-  const fmt = document.getElementById("imp-format").value;
+  const fmt = document.getElementById("imp-format")?.value || "json";
   const content = document.getElementById("imp-content").value;
   const targetSec = document.getElementById("imp-target-sec").value || null;
   const box = document.getElementById("imp-preview-box");
@@ -1483,7 +1504,7 @@ async function previewBulkImport() {
 }
 
 async function commitBulkImport() {
-  const fmt = document.getElementById("imp-format").value;
+  const fmt = document.getElementById("imp-format")?.value || "json";
   const content = document.getElementById("imp-content").value;
   const targetSec = document.getElementById("imp-target-sec").value || null;
   try {
@@ -1992,7 +2013,7 @@ async function renderAdminLiveCandidates(silent = false) {
                         ${
                           c.is_frozen
                             ? `<span class="badge badge-rose">Frozen</span> <button class="btn btn-outline btn-sm" style="margin-top:4px" onclick="loadAdminDashboard('proctoring')">Review</button>`
-                            : `<span class="badge badge-emerald">Active</span>${c.proctor_warnings ? `<div class="muted" style="font-size:0.74rem">${c.proctor_warnings} warn</div>` : ""}`
+                            : `<span class="badge badge-emerald">Active</span>${c.proctor_warnings ? `<div class="muted" style="font-size:0.74rem">${c.proctor_warnings} warn</div>` : ""} <button class="btn btn-danger btn-sm" style="margin-top:4px" onclick="adminFreezeLiveAttempt(${c.attempt_id})">Freeze</button>`
                         }
                       </td>
                     </tr>`
@@ -2133,7 +2154,7 @@ async function fetchAdminExamAnalytics() {
                           <strong>${escapeHtml(qr.section_title)}</strong>
                           <div class="muted" style="font-size:0.74rem">${qTypeLabel(qr.section_type)}</div>
                         </td>
-                        <td style="max-width:250px">${escapeHtml(qr.prompt)}</td>
+                        <td style="max-width:250px">${renderRichContent(qr.prompt)}</td>
                         <td style="min-width:310px">
                           <div class="resp-bar-stack">${distHtml}</div>
                           <div class="muted" style="font-size:0.74rem; margin-top:4px">Unattempted: ${qr.unattempted_count}</div>
@@ -2240,7 +2261,7 @@ async function openConciseStudentAttempt(attemptId) {
                 return `
                   <tr>
                     <td class="mono" style="white-space:nowrap">Q${r.question_number}<div class="muted" style="font-size:0.7rem">${escapeHtml(r.section_title)}</div></td>
-                    <td>${escapeHtml(r.prompt)}</td>
+                    <td>${renderRichContent(r.prompt)}</td>
                     <td class="mono" style="color:${statusClr}; font-weight:600">${escapeHtml(r.selected_answer)}</td>
                     <td class="mono" style="color:var(--emerald)">${escapeHtml(r.correct_answer)}</td>
                     <td class="mono" style="white-space:nowrap">${r.time_spent_seconds}s</td>
@@ -2321,7 +2342,7 @@ async function renderAdminProctoring(silent = false) {
           frozen.length
             ? `<div class="table-wrap"><table class="data-table">
                 <thead>
-                  <tr><th>Candidate</th><th>Exam</th><th>Freeze Reason</th><th>Remaining Time</th><th>Actions</th></tr>
+                  <tr><th>Candidate</th><th>Exam</th><th>Freeze Reason</th><th>Frozen Timer</th><th>Actions</th></tr>
                 </thead>
                 <tbody>
                   ${frozen
@@ -2334,7 +2355,10 @@ async function renderAdminProctoring(silent = false) {
                       </td>
                       <td><strong>${escapeHtml(f.exam_title)}</strong></td>
                       <td><span class="badge badge-rose">${escapeHtml(f.freeze_reason)}</span></td>
-                      <td class="mono">${f.remaining_seconds === null ? "Untimed" : formatDuration(f.remaining_seconds)}</td>
+                      <td class="mono">
+                        ${f.remaining_seconds === null ? "Untimed" : `<div>Expiry: ${formatDuration(f.remaining_seconds)}</div>`}
+                        <div class="muted" style="font-size:0.74rem">Left off at: ${formatDuration(f.total_time_spent_seconds || 0)} spent</div>
+                      </td>
                       <td>
                         <div style="display:flex; gap:8px; flex-wrap:wrap;">
                           <button class="btn btn-success btn-sm" onclick="adminResumeFrozenAttempt(${f.attempt_id})">Resume Test</button>
@@ -2378,6 +2402,25 @@ async function renderAdminProctoring(silent = false) {
     `;
   } catch (err) {
     if (!silent) showToast(err.message, "error");
+  }
+}
+
+async function adminFreezeLiveAttempt(attemptId) {
+  const ok = await showConfirmDialog({
+    title: "Freeze Candidate Test?",
+    message: "This will immediately pause the candidate's active exam and lock their screen for proctoring review. Their timer and answers remain saved at this exact point.",
+    confirmText: "Freeze Test",
+    danger: true,
+  });
+  if (!ok) return;
+  try {
+    await apiRequest("POST", `/api/admin/attempts/${attemptId}/freeze`, {
+      reason: "Frozen by Administrator from Live Test Monitor",
+    });
+    showToast("Candidate test frozen for review.", "info");
+    await renderAdminLiveCandidates();
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
 

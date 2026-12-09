@@ -2,7 +2,7 @@
 
 import json
 import random
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from auth import utc_now_iso
@@ -39,6 +39,7 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
 
         has_alt = bool(prompt_alt.strip() or alt_opt_map)
         sol_alt = (q["solution_alt"] or "") if "solution_alt" in q_cols_available else ""
+        image_url = (q["image_url"] or "") if "image_url" in q_cols_available else ""
 
         q_dict = {
             "id": q["id"],
@@ -46,6 +47,7 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
             "exam_id": q["exam_id"],
             "question_type": q["question_type"],
             "prompt": q["prompt"],
+            "image_url": image_url,
             "options": base_options,
             "secondary_language": sec_lang or ("Hindi" if has_alt else ""),
             "prompt_alt": prompt_alt,
@@ -77,8 +79,14 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
             q["effective_negative_marks"] = eff_neg
             sec_marks += eff_marks
 
+        pool_count = int(s["questions_to_serve"] or 0) if "questions_to_serve" in s.keys() else 0
+        pool_total = len(qs)
+        served_count = min(pool_count, pool_total) if pool_count > 0 else pool_total
+        if 0 < served_count < pool_total and pool_total > 0:
+            sec_marks = (sec_marks / pool_total) * served_count
+
         total_marks += sec_marks
-        total_questions += len(qs)
+        total_questions += served_count
         computed_section_time += s["time_limit_seconds"] or 0
 
         sections.append(
@@ -92,7 +100,10 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
                 "time_limit_seconds": s["time_limit_seconds"] or 0,
                 "marks_per_question": s["marks_per_question"],
                 "negative_marks": s["negative_marks"],
-                "question_count": len(qs),
+                "questions_to_serve": pool_count,
+                "pool_total_questions": pool_total,
+                "served_question_count": served_count,
+                "question_count": served_count,
                 "section_max_marks": round(sec_marks, 2),
                 "questions": qs,
             }
@@ -149,10 +160,22 @@ def _build_shuffled_orders(exam: dict) -> tuple[dict[str, list[int]], dict[str, 
     opt_order: dict[str, list[str]] = {}
     for sec in exam["sections"]:
         q_ids = [q["id"] for q in sec["questions"]]
-        if exam["randomize_questions"]:
+        pool_count = int(sec.get("questions_to_serve") or 0)
+        if 0 < pool_count < len(q_ids):
+            sampled = random.sample(q_ids, pool_count)
+            if exam["randomize_questions"]:
+                q_ids = sampled
+            else:
+                sampled_set = set(sampled)
+                q_ids = [qid for qid in q_ids if qid in sampled_set]
+        elif exam["randomize_questions"]:
             random.shuffle(q_ids)
+
         q_order[str(sec["id"])] = q_ids
+        drawn_set = set(q_ids)
         for q in sec["questions"]:
+            if q["id"] not in drawn_set:
+                continue
             opts = q["options"]
             if opts and q["question_type"] in ("single_choice", "multi_choice"):
                 opt_ids = [o["id"] for o in opts]
@@ -166,6 +189,8 @@ def _build_shuffled_orders(exam: dict) -> tuple[dict[str, list[int]], dict[str, 
 
 def _apply_order_to_exam(exam: dict, q_order: dict, opt_order: dict) -> dict:
     ordered_sections = []
+    tot_qs = 0
+    tot_marks = 0.0
     for sec in exam["sections"]:
         sec_qs_by_id = {q["id"]: q for q in sec["questions"]}
         ordered_q_ids = q_order.get(str(sec["id"]), [q["id"] for q in sec["questions"]])
@@ -179,11 +204,18 @@ def _apply_order_to_exam(exam: dict, q_order: dict, opt_order: dict) -> dict:
                 opt_by_id = {o["id"]: o for o in q["options"]}
                 q_copy["options"] = [opt_by_id[oid] for oid in opt_order[str(qid)] if oid in opt_by_id]
             ordered_qs.append(q_copy)
+        sec_max = round(sum(float(q.get("effective_marks") or sec["marks_per_question"] or 1.0) for q in ordered_qs), 2)
+        tot_qs += len(ordered_qs)
+        tot_marks += sec_max
         sec_copy = dict(sec)
         sec_copy["questions"] = ordered_qs
+        sec_copy["question_count"] = len(ordered_qs)
+        sec_copy["section_max_marks"] = sec_max
         ordered_sections.append(sec_copy)
     exam_payload = dict(exam)
     exam_payload["sections"] = ordered_sections
+    exam_payload["total_questions"] = tot_qs
+    exam_payload["total_marks"] = round(tot_marks, 2)
     return exam_payload
 
 
@@ -220,6 +252,193 @@ def get_user_attempt_status(conn, exam_id: int, user_id: int) -> dict:
     }
 
 
+def _parse_iso_dt(raw: str | None) -> datetime | None:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _compute_server_elapsed(attempt_row, now_dt: datetime | None = None) -> int:
+    """Compute authoritative elapsed seconds using server start timestamp minus admin-approved paused time."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    stored = int(attempt_row["total_time_spent_seconds"] or 0)
+    keys = set(attempt_row.keys())
+    started_dt = _parse_iso_dt(attempt_row["started_at"] if "started_at" in keys else None)
+    if not started_dt:
+        return stored
+    paused = int(attempt_row["paused_seconds"] or 0) if "paused_seconds" in keys else 0
+    is_frozen = bool(attempt_row["is_frozen"]) if "is_frozen" in keys else False
+    frozen_dt = _parse_iso_dt(attempt_row["frozen_at"] if "frozen_at" in keys else None) if is_frozen else None
+    ref_dt = frozen_dt if frozen_dt else now_dt
+    wall_elapsed = max(0, int((ref_dt - started_dt).total_seconds()) - paused)
+    return max(stored, wall_elapsed)
+
+
+def _compute_section_server_elapsed(attempt_row, cur_sec: dict, sec_times: dict, now_dt: datetime | None = None) -> int:
+    """Compute authoritative elapsed seconds in the current section."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    stored_sec = int(sec_times.get(str(cur_sec["id"]), 0))
+    keys = set(attempt_row.keys())
+    sec_started_dt = _parse_iso_dt(attempt_row["section_started_at"] if "section_started_at" in keys else None)
+    if not sec_started_dt:
+        sec_started_dt = _parse_iso_dt(attempt_row["started_at"] if "started_at" in keys else None)
+    if not sec_started_dt:
+        return stored_sec
+    sec_paused = int(attempt_row["section_paused_seconds"] or 0) if "section_paused_seconds" in keys else 0
+    is_frozen = bool(attempt_row["is_frozen"]) if "is_frozen" in keys else False
+    frozen_dt = _parse_iso_dt(attempt_row["frozen_at"] if "frozen_at" in keys else None) if is_frozen else None
+    ref_dt = frozen_dt if frozen_dt else now_dt
+    wall_sec = max(0, int((ref_dt - sec_started_dt).total_seconds()) - sec_paused)
+    return max(stored_sec, wall_sec)
+
+
+def _compute_attempt_remaining_info(exam: dict, attempt_row, now_dt: datetime | None = None) -> tuple[int, int | None, int | None, int]:
+    """Return (total_elapsed, overall_remaining_or_None, cur_sec_remaining_or_None, cur_sec_idx)."""
+    now_dt = now_dt or datetime.now(timezone.utc)
+    total_elapsed = _compute_server_elapsed(attempt_row, now_dt)
+    if attempt_row["is_frozen"]:
+        overall_rem = _compute_freeze_remaining_seconds(exam, attempt_row)
+    elif exam["timing_mode"] != "unrestricted" and exam["total_time_seconds"] > 0:
+        overall_rem = max(0, int(exam["total_time_seconds"]) - total_elapsed)
+    else:
+        overall_rem = None
+
+    sections = exam.get("sections") or []
+    cur_idx = int(attempt_row["current_section_index"] or 0) if "current_section_index" in attempt_row.keys() else 0
+    sec_rem = None
+    if sections:
+        cur_idx = max(0, min(cur_idx, len(sections) - 1))
+        cur_sec = sections[cur_idx]
+        if exam["timing_mode"] == "per_section" and cur_sec["time_limit_seconds"] > 0:
+            sec_times = json.loads(attempt_row["section_time_spent_json"] or "{}")
+            sec_elapsed = _compute_section_server_elapsed(attempt_row, cur_sec, sec_times, now_dt)
+            sec_rem = max(0, int(cur_sec["time_limit_seconds"]) - sec_elapsed)
+    return total_elapsed, overall_rem, sec_rem, cur_idx
+
+
+def _sync_attempt_server_clock(conn, exam: dict, attempt_row, now_dt: datetime | None = None) -> tuple[object, dict | None]:
+    """
+    Synchronize an in-progress attempt with the authoritative server clock.
+    Auto-submits if the overall or final per-section timer expired on the server.
+    """
+    now_dt = now_dt or datetime.now(timezone.utc)
+    if attempt_row["status"] != "in_progress":
+        return attempt_row, None
+
+    if attempt_row["is_frozen"]:
+        rem = _compute_freeze_remaining_seconds(exam, attempt_row)
+        if rem is not None and rem <= 0:
+            reason = attempt_row["freeze_reason"] or "Proctoring violation"
+            res = submit_attempt(
+                conn,
+                attempt_row["id"],
+                attempt_row["user_id"],
+                auto_submitted_reason=f"Auto-submitted: Timer expired while frozen ({reason})",
+                allow_if_frozen=True,
+            )
+            refreshed = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_row["id"],)).fetchone()
+            return refreshed, res
+        return attempt_row, None
+
+    server_total = _compute_server_elapsed(attempt_row, now_dt)
+    if exam["timing_mode"] == "overall" and exam["total_time_seconds"] > 0 and server_total >= exam["total_time_seconds"]:
+        conn.execute(
+            "UPDATE attempts SET total_time_spent_seconds = ? WHERE id = ?",
+            (int(exam["total_time_seconds"]), attempt_row["id"]),
+        )
+        conn.commit()
+        res = submit_attempt(
+            conn,
+            attempt_row["id"],
+            attempt_row["user_id"],
+            auto_submitted_reason="Auto-submitted: Server exam timer expired",
+            allow_if_frozen=True,
+        )
+        refreshed = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_row["id"],)).fetchone()
+        return refreshed, res
+
+    keys = set(attempt_row.keys())
+    sec_times = json.loads(attempt_row["section_time_spent_json"] or "{}")
+    cur_idx = int(attempt_row["current_section_index"] or 0) if "current_section_index" in keys else 0
+    cur_q_idx = int(attempt_row["current_question_index"] or 0) if "current_question_index" in keys else 0
+    sec_started_at = attempt_row["section_started_at"] if "section_started_at" in keys else attempt_row["started_at"]
+    sec_paused = int(attempt_row["section_paused_seconds"] or 0) if "section_paused_seconds" in keys else 0
+
+    sections = exam.get("sections") or []
+    changed = server_total != int(attempt_row["total_time_spent_seconds"] or 0)
+
+    if exam["timing_mode"] == "per_section" and sections:
+        cur_idx = max(0, min(cur_idx, len(sections) - 1))
+        while cur_idx < len(sections):
+            cur_sec = sections[cur_idx]
+            limit = int(cur_sec["time_limit_seconds"] or 0)
+            sec_elapsed = _compute_section_server_elapsed(attempt_row, cur_sec, sec_times, now_dt)
+            if limit > 0 and sec_elapsed >= limit:
+                sec_times[str(cur_sec["id"])] = limit
+                overflow = sec_elapsed - limit
+                changed = True
+                if cur_idx < len(sections) - 1:
+                    cur_idx += 1
+                    cur_q_idx = 0
+                    sec_paused = 0
+                    next_start_dt = now_dt - timedelta(seconds=overflow)
+                    sec_started_at = next_start_dt.isoformat()
+                    next_sec = sections[cur_idx]
+                    sec_times[str(next_sec["id"])] = max(int(sec_times.get(str(next_sec["id"]), 0)), overflow)
+                    # Update temporary attempt_row projection via DB only if looping again
+                    attempt_row = dict(attempt_row)
+                    attempt_row["section_started_at"] = sec_started_at
+                    attempt_row["section_paused_seconds"] = 0
+                    attempt_row["section_time_spent_json"] = json.dumps(sec_times)
+                else:
+                    capped_total = min(server_total, int(exam["total_time_seconds"] or server_total))
+                    conn.execute(
+                        """
+                        UPDATE attempts
+                        SET total_time_spent_seconds = ?, section_time_spent_json = ?, current_section_index = ?,
+                            current_question_index = ?, section_started_at = ?, section_paused_seconds = ?
+                        WHERE id = ?
+                        """,
+                        (capped_total, json.dumps(sec_times), cur_idx, cur_q_idx, sec_started_at, sec_paused, attempt_row["id"]),
+                    )
+                    conn.commit()
+                    res = submit_attempt(
+                        conn,
+                        attempt_row["id"],
+                        attempt_row["user_id"],
+                        auto_submitted_reason="Auto-submitted: Server section timer expired",
+                        allow_if_frozen=True,
+                    )
+                    refreshed = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_row["id"],)).fetchone()
+                    return refreshed, res
+            else:
+                if sec_elapsed != int(sec_times.get(str(cur_sec["id"]), 0)):
+                    sec_times[str(cur_sec["id"])] = sec_elapsed
+                    changed = True
+                break
+
+    if changed:
+        conn.execute(
+            """
+            UPDATE attempts
+            SET total_time_spent_seconds = ?, section_time_spent_json = ?, current_section_index = ?,
+                current_question_index = ?, section_started_at = ?, section_paused_seconds = ?
+            WHERE id = ?
+            """,
+            (server_total, json.dumps(sec_times), cur_idx, cur_q_idx, sec_started_at, sec_paused, attempt_row["id"]),
+        )
+        conn.commit()
+        attempt_row = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_row["id"],)).fetchone()
+
+    return attempt_row, None
+
+
 def start_or_resume_attempt(conn, exam_id: int, user_id: int, force_new: bool = False) -> dict:
     exam = get_exam_full(conn, exam_id, include_answers=False)
     if not exam:
@@ -241,7 +460,16 @@ def start_or_resume_attempt(conn, exam_id: int, user_id: int, force_new: bool = 
             (exam_id, user_id),
         ).fetchone()
         if existing:
-            return _build_attempt_payload(conn, exam, existing)
+            synced_row, auto_res = _sync_attempt_server_clock(conn, exam, existing)
+            if auto_res is not None:
+                return {
+                    "attempt_id": existing["id"],
+                    "status": "submitted",
+                    "auto_submitted": True,
+                    "auto_submitted_reason": auto_res["summary"].get("auto_submitted_reason") or "Server exam timer expired",
+                    "result": auto_res,
+                }
+            return _build_attempt_payload(conn, exam, synced_row)
 
     att_status = get_user_attempt_status(conn, exam_id, user_id)
     if not att_status["can_start_new"]:
@@ -251,13 +479,22 @@ def start_or_resume_attempt(conn, exam_id: int, user_id: int, force_new: bool = 
 
     q_order, opt_order = _build_shuffled_orders(exam)
 
+    drawn_max_score = 0.0
+    for sec in exam["sections"]:
+        sec_qs_by_id = {q["id"]: q for q in sec["questions"]}
+        for qid in q_order.get(str(sec["id"]), []):
+            q = sec_qs_by_id.get(qid)
+            if q:
+                drawn_max_score += float(q.get("effective_marks") or sec["marks_per_question"] or 1.0)
+    drawn_max_score = round(drawn_max_score, 2) if drawn_max_score > 0 else exam["total_marks"]
+
     now = utc_now_iso()
     conn.execute(
         """
-        INSERT INTO attempts (exam_id, user_id, status, question_order_json, option_order_json, started_at, max_score)
-        VALUES (?, ?, 'in_progress', ?, ?, ?, ?)
+        INSERT INTO attempts (exam_id, user_id, status, question_order_json, option_order_json, started_at, section_started_at, max_score)
+        VALUES (?, ?, 'in_progress', ?, ?, ?, ?, ?)
         """,
-        (exam_id, user_id, json.dumps(q_order), json.dumps(opt_order), now, exam["total_marks"]),
+        (exam_id, user_id, json.dumps(q_order), json.dumps(opt_order), now, now, drawn_max_score),
     )
     attempt_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
     conn.commit()
@@ -284,6 +521,8 @@ def _build_attempt_payload(conn, exam: dict, attempt_row) -> dict:
     }
 
     ordered_sections = []
+    tot_qs = 0
+    tot_marks = 0.0
     for sec in exam["sections"]:
         sec_qs_by_id = {q["id"]: q for q in sec["questions"]}
         ordered_q_ids = q_order.get(str(sec["id"]), [q["id"] for q in sec["questions"]])
@@ -302,25 +541,46 @@ def _build_attempt_payload(conn, exam: dict, attempt_row) -> dict:
             q_copy["time_spent_seconds"] = saved.get("time_spent_seconds", 0)
             ordered_qs.append(q_copy)
 
+        sec_max = round(sum(float(q.get("effective_marks") or sec["marks_per_question"] or 1.0) for q in ordered_qs), 2)
+        tot_qs += len(ordered_qs)
+        tot_marks += sec_max
         sec_copy = dict(sec)
         sec_copy["questions"] = ordered_qs
+        sec_copy["question_count"] = len(ordered_qs)
+        sec_copy["section_max_marks"] = sec_max
         ordered_sections.append(sec_copy)
 
     exam_payload = dict(exam)
     exam_payload["sections"] = ordered_sections
+    exam_payload["total_questions"] = tot_qs
+    exam_payload["total_marks"] = round(tot_marks, 2)
+
+    total_elapsed, overall_rem, cur_sec_rem, cur_sec_idx = _compute_attempt_remaining_info(exam_payload, attempt_row)
+    keys = set(attempt_row.keys())
+    cur_q_idx = int(attempt_row["current_question_index"] or 0) if "current_question_index" in keys else 0
+    if ordered_sections and 0 <= cur_sec_idx < len(ordered_sections):
+        sec_q_len = len(ordered_sections[cur_sec_idx]["questions"])
+        cur_q_idx = max(0, min(cur_q_idx, max(0, sec_q_len - 1)))
+    else:
+        cur_q_idx = 0
 
     return {
         "attempt_id": attempt_row["id"],
         "status": attempt_row["status"],
         "started_at": attempt_row["started_at"],
-        "total_time_spent_seconds": attempt_row["total_time_spent_seconds"] or 0,
+        "server_now": utc_now_iso(),
+        "paused_seconds": int(attempt_row["paused_seconds"] or 0) if "paused_seconds" in keys else 0,
+        "total_time_spent_seconds": total_elapsed,
+        "server_remaining_seconds": overall_rem,
+        "current_section_remaining_seconds": cur_sec_rem,
         "section_time_spent": json.loads(attempt_row["section_time_spent_json"] or "{}"),
-        "proctor_warnings": int(attempt_row["proctor_warnings"] or 0) if "proctor_warnings" in attempt_row.keys() else 0,
-        "is_frozen": bool(attempt_row["is_frozen"]) if "is_frozen" in attempt_row.keys() else False,
-        "freeze_reason": (attempt_row["freeze_reason"] or "") if "freeze_reason" in attempt_row.keys() else "",
-        "frozen_at": attempt_row["frozen_at"] if "frozen_at" in attempt_row.keys() else None,
-        "resume_count": int(attempt_row["resume_count"] or 0) if "resume_count" in attempt_row.keys() else 0,
-        "current_section_index": int(attempt_row["current_section_index"] or 0) if "current_section_index" in attempt_row.keys() else 0,
+        "proctor_warnings": int(attempt_row["proctor_warnings"] or 0) if "proctor_warnings" in keys else 0,
+        "is_frozen": bool(attempt_row["is_frozen"]) if "is_frozen" in keys else False,
+        "freeze_reason": (attempt_row["freeze_reason"] or "") if "freeze_reason" in keys else "",
+        "frozen_at": attempt_row["frozen_at"] if "frozen_at" in keys else None,
+        "resume_count": int(attempt_row["resume_count"] or 0) if "resume_count" in keys else 0,
+        "current_section_index": cur_sec_idx,
+        "current_question_index": cur_q_idx,
         "proctoring_enabled": True,
         "practice_mode": False,
         "exam": exam_payload,
@@ -355,6 +615,8 @@ def freeze_attempt(
     section_times: dict | None = None,
     total_time_spent_seconds: int | None = None,
     proctor_warnings: int | None = None,
+    current_section_index: int | None = None,
+    current_question_index: int | None = None,
 ) -> dict:
     attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
     if not attempt:
@@ -373,6 +635,8 @@ def freeze_attempt(
             section_times=section_times,
             total_time_spent_seconds=total_time_spent_seconds,
             proctor_warnings=proctor_warnings,
+            current_section_index=current_section_index,
+            current_question_index=current_question_index,
             allow_if_frozen=True,
         )
         conn.execute(
@@ -389,6 +653,35 @@ def freeze_attempt(
     return get_attempt_live_status(conn, attempt_id, user_id)
 
 
+def admin_freeze_attempt(
+    conn,
+    attempt_id: int,
+    reason: str | None = None,
+) -> dict:
+    """Allow an administrator to freeze an in-progress attempt immediately from Live Monitor."""
+    attempt = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    if not attempt:
+        raise ValueError("Attempt not found")
+    if attempt["status"] != "in_progress":
+        raise ValueError("Attempt is already submitted and cannot be frozen.")
+    if not attempt["is_frozen"]:
+        server_total = _compute_server_elapsed(attempt)
+        clean_reason = str(reason or "").strip() or "Frozen by Administrator for proctoring review"
+        conn.execute(
+            """
+            UPDATE attempts
+            SET is_frozen = 1,
+                freeze_reason = ?,
+                frozen_at = ?,
+                total_time_spent_seconds = ?
+            WHERE id = ? AND status = 'in_progress'
+            """,
+            (clean_reason, utc_now_iso(), server_total, attempt_id),
+        )
+        conn.commit()
+    return get_attempt_live_status(conn, attempt_id)
+
+
 def get_attempt_live_status(conn, attempt_id: int, user_id: int | None = None) -> dict:
     if user_id is not None:
         attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
@@ -398,29 +691,25 @@ def get_attempt_live_status(conn, attempt_id: int, user_id: int | None = None) -
         raise ValueError("Attempt not found")
 
     exam = get_exam_full(conn, attempt["exam_id"], include_answers=False)
-    rem_sec = None
-    if attempt["status"] == "in_progress" and attempt["is_frozen"]:
-        rem_sec = _compute_freeze_remaining_seconds(exam, attempt)
-        if rem_sec is not None and rem_sec <= 0:
-            reason = attempt["freeze_reason"] or "Proctoring violation"
-            submit_attempt(
-                conn,
-                attempt_id,
-                attempt["user_id"],
-                auto_submitted_reason=f"Auto-submitted: Timer expired while frozen ({reason})",
-                allow_if_frozen=True,
-            )
-            attempt = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    attempt, _ = _sync_attempt_server_clock(conn, exam, attempt)
+    total_elapsed, overall_rem, cur_sec_rem, cur_sec_idx = _compute_attempt_remaining_info(exam, attempt)
+    keys = set(attempt.keys())
 
     return {
         "attempt_id": attempt["id"],
         "exam_id": attempt["exam_id"],
         "status": attempt["status"],
+        "started_at": attempt["started_at"],
+        "server_now": utc_now_iso(),
+        "paused_seconds": int(attempt["paused_seconds"] or 0) if "paused_seconds" in keys else 0,
         "is_frozen": bool(attempt["is_frozen"]),
         "freeze_reason": attempt["freeze_reason"] or "",
         "frozen_at": attempt["frozen_at"],
-        "remaining_seconds": rem_sec,
-        "total_time_spent_seconds": attempt["total_time_spent_seconds"] or 0,
+        "remaining_seconds": overall_rem,
+        "current_section_remaining_seconds": cur_sec_rem,
+        "current_section_index": cur_sec_idx,
+        "current_question_index": int(attempt["current_question_index"] or 0) if "current_question_index" in keys else 0,
+        "total_time_spent_seconds": total_elapsed,
         "section_time_spent": json.loads(attempt["section_time_spent_json"] or "{}"),
         "proctor_warnings": int(attempt["proctor_warnings"] or 0),
         "resume_count": int(attempt["resume_count"] or 0),
@@ -434,6 +723,12 @@ def admin_resume_attempt(conn, attempt_id: int) -> dict:
         raise ValueError("Attempt not found")
     if attempt["status"] != "in_progress":
         raise ValueError("Attempt is already submitted and cannot be resumed.")
+    keys = set(attempt.keys())
+    frozen_dt = _parse_iso_dt(attempt["frozen_at"] if "frozen_at" in keys else None)
+    freeze_duration = max(0, int((datetime.now(timezone.utc) - frozen_dt).total_seconds())) if frozen_dt else 0
+    new_paused = (int(attempt["paused_seconds"] or 0) if "paused_seconds" in keys else 0) + freeze_duration
+    new_sec_paused = (int(attempt["section_paused_seconds"] or 0) if "section_paused_seconds" in keys else 0) + freeze_duration
+
     conn.execute(
         """
         UPDATE attempts
@@ -441,10 +736,12 @@ def admin_resume_attempt(conn, attempt_id: int) -> dict:
             freeze_reason = '',
             frozen_at = NULL,
             proctor_warnings = 0,
+            paused_seconds = ?,
+            section_paused_seconds = ?,
             resume_count = COALESCE(resume_count, 0) + 1
         WHERE id = ?
         """,
-        (attempt_id,),
+        (new_paused, new_sec_paused, attempt_id),
     )
     conn.commit()
     return get_attempt_live_status(conn, attempt_id)
@@ -545,8 +842,9 @@ def save_attempt_progress(
     total_time_spent_seconds: int | None = None,
     proctor_warnings: int | None = None,
     current_section_index: int | None = None,
+    current_question_index: int | None = None,
     allow_if_frozen: bool = False,
-) -> None:
+) -> dict:
     attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
     if not attempt:
         raise ValueError("Attempt not found")
@@ -564,6 +862,15 @@ def save_attempt_progress(
     review_flags = review_flags or {}
     question_times = question_times or {}
 
+    existing_rows = conn.execute(
+        "SELECT id, question_id, user_answer_json, is_marked_for_review, time_spent_seconds FROM attempt_answers WHERE attempt_id = ?",
+        (attempt_id,),
+    ).fetchall()
+    existing_map = {r["question_id"]: r for r in existing_rows}
+
+    updates_batch: list[tuple] = []
+    inserts_batch: list[tuple] = []
+
     all_qids = set(q_to_sec.keys())
     for qid in all_qids:
         q_key = str(qid)
@@ -578,46 +885,92 @@ def save_attempt_progress(
         is_rev = 1 if review_flags.get(q_key) else 0
         t_sec = int(question_times.get(q_key) or 0)
 
-        existing = conn.execute(
-            "SELECT id, user_answer_json, is_marked_for_review, time_spent_seconds FROM attempt_answers WHERE attempt_id = ? AND question_id = ?",
-            (attempt_id, qid),
-        ).fetchone()
+        existing = existing_map.get(qid)
         if existing:
             new_ans = ans_json if has_ans else existing["user_answer_json"]
             new_rev = is_rev if has_rev else existing["is_marked_for_review"]
             new_time = t_sec if has_time else existing["time_spent_seconds"]
-            conn.execute(
-                """
-                UPDATE attempt_answers
-                SET user_answer_json = ?, is_marked_for_review = ?, time_spent_seconds = ?
-                WHERE id = ?
-                """,
-                (new_ans, new_rev, new_time, existing["id"]),
-            )
+            updates_batch.append((new_ans, new_rev, new_time, existing["id"]))
         else:
-            conn.execute(
-                """
-                INSERT INTO attempt_answers (attempt_id, question_id, section_id, user_answer_json, is_marked_for_review, time_spent_seconds)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                (attempt_id, qid, q_to_sec[qid], ans_json, is_rev, t_sec),
-            )
+            inserts_batch.append((attempt_id, qid, q_to_sec[qid], ans_json, is_rev, t_sec))
 
-    if section_times is not None or total_time_spent_seconds is not None or proctor_warnings is not None or current_section_index is not None:
+    if updates_batch:
+        conn.executemany(
+            """
+            UPDATE attempt_answers
+            SET user_answer_json = ?, is_marked_for_review = ?, time_spent_seconds = ?
+            WHERE id = ?
+            """,
+            updates_batch,
+        )
+    if inserts_batch:
+        conn.executemany(
+            """
+            INSERT INTO attempt_answers (attempt_id, question_id, section_id, user_answer_json, is_marked_for_review, time_spent_seconds)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            inserts_batch,
+        )
+
+    if (
+        section_times is not None
+        or total_time_spent_seconds is not None
+        or proctor_warnings is not None
+        or current_section_index is not None
+        or current_question_index is not None
+    ):
+        keys = set(attempt.keys())
         sec_json = json.dumps(section_times) if section_times is not None else attempt["section_time_spent_json"]
-        tot_t = int(total_time_spent_seconds) if total_time_spent_seconds is not None else attempt["total_time_spent_seconds"]
-        pw = max(int(proctor_warnings or 0), int(attempt["proctor_warnings"] or 0)) if "proctor_warnings" in attempt.keys() else 0
-        prev_sec_idx = int(attempt["current_section_index"] or 0) if "current_section_index" in attempt.keys() else 0
+        client_t = int(total_time_spent_seconds) if total_time_spent_seconds is not None else int(attempt["total_time_spent_seconds"] or 0)
+        server_t = _compute_server_elapsed(attempt)
+        tot_t = max(client_t, server_t)
+        pw = max(int(proctor_warnings or 0), int(attempt["proctor_warnings"] or 0)) if "proctor_warnings" in keys else 0
+        prev_sec_idx = int(attempt["current_section_index"] or 0) if "current_section_index" in keys else 0
         cur_sec_idx = (
             max(prev_sec_idx, int(current_section_index))
             if current_section_index is not None
             else prev_sec_idx
         )
+        prev_q_idx = int(attempt["current_question_index"] or 0) if "current_question_index" in keys else 0
+        cur_q_idx = (
+            max(0, int(current_question_index))
+            if current_question_index is not None
+            else (0 if cur_sec_idx > prev_sec_idx else prev_q_idx)
+        )
+        sec_started_at = attempt["section_started_at"] if "section_started_at" in keys else attempt["started_at"]
+        sec_paused = int(attempt["section_paused_seconds"] or 0) if "section_paused_seconds" in keys else 0
+        if cur_sec_idx > prev_sec_idx:
+            sec_started_at = utc_now_iso()
+            sec_paused = 0
         conn.execute(
-            "UPDATE attempts SET section_time_spent_json = ?, total_time_spent_seconds = ?, proctor_warnings = ?, current_section_index = ? WHERE id = ?",
-            (sec_json, tot_t, pw, cur_sec_idx, attempt_id),
+            """
+            UPDATE attempts
+            SET section_time_spent_json = ?, total_time_spent_seconds = ?, proctor_warnings = ?,
+                current_section_index = ?, current_question_index = ?, section_started_at = ?, section_paused_seconds = ?
+            WHERE id = ?
+            """,
+            (sec_json, tot_t, pw, cur_sec_idx, cur_q_idx, sec_started_at, sec_paused, attempt_id),
         )
     conn.commit()
+    refreshed = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+    exam = get_exam_full(conn, attempt["exam_id"], include_answers=False)
+    total_elapsed, overall_rem, cur_sec_rem, cur_sec_idx = _compute_attempt_remaining_info(exam, refreshed)
+    server_expired = bool(
+        not allow_if_frozen
+        and exam
+        and exam["timing_mode"] == "overall"
+        and exam["total_time_seconds"] > 0
+        and total_elapsed >= exam["total_time_seconds"]
+    )
+    return {
+        "ok": True,
+        "total_time_spent_seconds": total_elapsed,
+        "server_remaining_seconds": overall_rem,
+        "current_section_index": cur_sec_idx,
+        "current_section_remaining_seconds": cur_sec_rem,
+        "server_time_expired": server_expired,
+        "server_now": utc_now_iso(),
+    }
 
 
 def _grade_question(q_type: str, user_ans, correct_ans, eff_marks: float, eff_neg: float) -> tuple[int | None, float]:
@@ -710,18 +1063,35 @@ def _regrade_attempt_row(conn, exam: dict, attempt_row, mark_submitted: bool = F
     unattempted_cnt = 0
     sum_q_times = 0
 
+    ans_updates: list[tuple] = []
+    ans_inserts: list[tuple] = []
+
     for sec in exam["sections"]:
         sec_key = str(sec["id"])
+        q_by_id = {q["id"]: q for q in sec["questions"]}
         valid_qids = [q["id"] for q in sec["questions"]]
         valid_set = set(valid_qids)
         existing_order = [qid for qid in q_order.get(sec_key, []) if qid in valid_set]
-        for qid in valid_qids:
-            if qid not in existing_order:
-                existing_order.append(qid)
+        pool_count = int(sec.get("questions_to_serve") or 0)
+        target_len = min(pool_count, len(valid_qids)) if pool_count > 0 else len(valid_qids)
+
+        if 0 < target_len < len(valid_qids):
+            existing_order = existing_order[:target_len]
+            if len(existing_order) < target_len:
+                for qid in valid_qids:
+                    if qid not in existing_order:
+                        existing_order.append(qid)
+                        if len(existing_order) >= target_len:
+                            break
+        else:
+            for qid in valid_qids:
+                if qid not in existing_order:
+                    existing_order.append(qid)
+
         new_q_order[sec_key] = existing_order
 
-        for q in sec["questions"]:
-            qid = q["id"]
+        for qid in existing_order:
+            q = q_by_id[qid]
             eff_marks = q["effective_marks"]
             eff_neg = q["effective_negative_marks"]
             max_score += eff_marks
@@ -742,18 +1112,23 @@ def _regrade_attempt_row(conn, exam: dict, attempt_row, mark_submitted: bool = F
             total_score += marks_awarded
 
             if row:
-                conn.execute(
-                    "UPDATE attempt_answers SET is_correct = ?, marks_awarded = ? WHERE id = ?",
-                    (db_corr, round(marks_awarded, 2), row["id"]),
-                )
+                ans_updates.append((db_corr, round(marks_awarded, 2), row["id"]))
             else:
-                conn.execute(
-                    """
-                    INSERT INTO attempt_answers (attempt_id, question_id, section_id, user_answer_json, is_marked_for_review, time_spent_seconds, is_correct, marks_awarded)
-                    VALUES (?, ?, ?, NULL, 0, 0, ?, ?)
-                    """,
-                    (attempt_id, qid, sec["id"], db_corr, round(marks_awarded, 2)),
-                )
+                ans_inserts.append((attempt_id, qid, sec["id"], db_corr, round(marks_awarded, 2)))
+
+    if ans_updates:
+        conn.executemany(
+            "UPDATE attempt_answers SET is_correct = ?, marks_awarded = ? WHERE id = ?",
+            ans_updates,
+        )
+    if ans_inserts:
+        conn.executemany(
+            """
+            INSERT INTO attempt_answers (attempt_id, question_id, section_id, user_answer_json, is_marked_for_review, time_spent_seconds, is_correct, marks_awarded)
+            VALUES (?, ?, ?, NULL, 0, 0, ?, ?)
+            """,
+            ans_inserts,
+        )
 
     total_score = round(total_score, 2)
     max_score = round(max_score, 2)
@@ -860,6 +1235,20 @@ def submit_attempt(
             total_time_spent_seconds=total_time_spent_seconds,
             proctor_warnings=proctor_warnings,
             allow_if_frozen=True,
+        )
+        attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
+
+    # Enforce authoritative server elapsed time (capped at exam limit if timed)
+    server_elapsed = _compute_server_elapsed(attempt)
+    if exam["timing_mode"] != "unrestricted" and exam["total_time_seconds"] > 0:
+        if server_elapsed > exam["total_time_seconds"]:
+            if not auto_submitted_reason:
+                auto_submitted_reason = "Auto-submitted: Server exam timer expired"
+            server_elapsed = int(exam["total_time_seconds"])
+    if server_elapsed != int(attempt["total_time_spent_seconds"] or 0):
+        conn.execute(
+            "UPDATE attempts SET total_time_spent_seconds = ? WHERE id = ?",
+            (server_elapsed, attempt_id),
         )
         attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
 
@@ -1063,6 +1452,7 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
                     "user_answer": user_ans,
                     "correct_answer": q["correct_answer"],
                     "is_correct": is_corr,
+                    "is_marked_for_review": bool(ar["is_marked_for_review"]) if ar else False,
                     "marks_awarded": round(marks_aw, 2),
                     "max_marks": q["effective_marks"],
                     "negative_marks": q["effective_negative_marks"],
@@ -1072,6 +1462,7 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
                     "difficulty": q["difficulty"],
                     "topic": q["topic"],
                     "solution": q["solution"],
+                    "image_url": q.get("image_url", ""),
                 }
             )
 
@@ -1080,15 +1471,17 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
         sec_acc = round((sec_correct / sec_attempted) * 100, 1) if sec_attempted > 0 else 0.0
         p_sec_scores = sec_peer_scores_list.get(sec_id, [sec_score])
         p_sec_times = sec_peer_times_list.get(sec_id, [sec_time])
+        drawn_qids_in_sec = [qid for qid in ordered_q_ids if qid in sec_qs_by_id]
+        drawn_sec_max = round(sum(sec_qs_by_id[qid]["effective_marks"] for qid in drawn_qids_in_sec), 2)
 
         sections_breakdown.append(
             {
                 "section_id": sec_id,
                 "title": sec["title"],
                 "question_type": sec["question_type"],
-                "question_count": sec["question_count"],
+                "question_count": len(drawn_qids_in_sec) if drawn_qids_in_sec else sec["question_count"],
                 "score": round(sec_score, 2),
-                "max_marks": sec["section_max_marks"],
+                "max_marks": drawn_sec_max if drawn_qids_in_sec else sec["section_max_marks"],
                 "correct": sec_correct,
                 "incorrect": sec_incorrect,
                 "unattempted": sec_unattempted,
@@ -1257,15 +1650,21 @@ def evaluate_practice_session(
         sec_id = sec["id"]
         sec_qs_by_id = {q["id"]: q for q in sec["questions"]}
         ordered_q_ids = q_order.get(str(sec_id), [q["id"] for q in sec["questions"]])
+        pool_count = int(sec.get("questions_to_serve") or 0)
         seen = set()
         final_qids = []
         for qid in ordered_q_ids:
             if qid in sec_qs_by_id and qid not in seen:
                 seen.add(qid)
                 final_qids.append(qid)
-        for q in sec["questions"]:
-            if q["id"] not in seen:
-                final_qids.append(q["id"])
+        if pool_count > 0 and pool_count < len(sec["questions"]):
+            final_qids = final_qids[:pool_count]
+            if not q_order.get(str(sec_id)):
+                final_qids = random.sample([q["id"] for q in sec["questions"]], pool_count)
+        else:
+            for q in sec["questions"]:
+                if q["id"] not in seen:
+                    final_qids.append(q["id"])
 
         sec_score = 0.0
         sec_corr = 0
@@ -1328,19 +1727,21 @@ def evaluate_practice_session(
                     "difficulty": q["difficulty"],
                     "topic": q["topic"],
                     "solution": q["solution"],
+                    "image_url": q.get("image_url", ""),
                 }
             )
 
         sec_time = int(section_times.get(str(sec_id), sec_q_time_sum))
         sec_att = sec_corr + sec_inc
+        sec_max_marks = round(sum(sec_qs_by_id[qid]["effective_marks"] for qid in final_qids), 2)
         sections_breakdown.append(
             {
                 "section_id": sec_id,
                 "title": sec["title"],
                 "question_type": sec["question_type"],
-                "question_count": sec["question_count"],
+                "question_count": len(final_qids),
                 "score": round(sec_score, 2),
-                "max_marks": sec["section_max_marks"],
+                "max_marks": sec_max_marks,
                 "correct": sec_corr,
                 "incorrect": sec_inc,
                 "unattempted": sec_unatt,
@@ -1421,29 +1822,15 @@ def get_live_candidates_for_admin(conn) -> list[dict]:
             continue
 
         sec_times = json.loads(r["section_time_spent_json"] or "{}")
-        cur_sec_idx = int(r["current_section_index"] or 0) if "current_section_index" in r.keys() else 0
+        total_spent, overall_rem, cur_sec_rem, cur_sec_idx = _compute_attempt_remaining_info(exam, r)
         sections = exam["sections"]
         if sections:
-            cur_sec_idx = max(0, min(cur_sec_idx, len(sections) - 1))
             cur_sec = sections[cur_sec_idx]
             cur_sec_title = cur_sec["title"]
-            cur_sec_spent = int(sec_times.get(str(cur_sec["id"]), 0))
-            if exam["timing_mode"] == "per_section" and cur_sec["time_limit_seconds"] > 0:
-                cur_sec_rem = max(0, cur_sec["time_limit_seconds"] - cur_sec_spent)
-            else:
-                cur_sec_rem = None
+            cur_sec_spent = _compute_section_server_elapsed(r, cur_sec, sec_times)
         else:
             cur_sec_title = "--"
             cur_sec_spent = 0
-            cur_sec_rem = None
-
-        total_spent = int(r["total_time_spent_seconds"] or 0)
-        if r["is_frozen"]:
-            overall_rem = _compute_freeze_remaining_seconds(exam, r)
-        elif exam["timing_mode"] != "unrestricted" and exam["total_time_seconds"] > 0:
-            overall_rem = max(0, int(exam["total_time_seconds"]) - total_spent)
-        else:
-            overall_rem = None
 
         stats_row = conn.execute(
             """
@@ -1457,7 +1844,8 @@ def get_live_candidates_for_admin(conn) -> list[dict]:
         ).fetchone()
         att_cnt = int(stats_row["attempted_cnt"] or 0) if stats_row else 0
         rev_cnt = int(stats_row["review_cnt"] or 0) if stats_row else 0
-        tot_qs = exam["total_questions"]
+        q_order_live = json.loads(r["question_order_json"] or "{}") if r["question_order_json"] else {}
+        tot_qs = sum(len(v) for v in q_order_live.values()) if q_order_live else exam["total_questions"]
         unatt_cnt = max(0, tot_qs - att_cnt)
 
         out.append(
@@ -1539,11 +1927,14 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
     analysis_rows = []
     global_idx = 0
     for sec in exam["sections"]:
+        pool_count = int(sec.get("questions_to_serve") or 0)
+        is_pooled_sec = 0 < pool_count < len(sec["questions"])
         for sec_q_idx, q in enumerate(sec["questions"], start=1):
             global_idx += 1
             qid = q["id"]
             q_type = q["question_type"]
             q_rows = ans_by_q.get(qid, [])
+            q_cohort = len(q_rows) if is_pooled_sec else cohort_size
 
             corr_cnt = 0
             inc_cnt = 0
@@ -1575,8 +1966,8 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
                     s_val = str(raw_ans).strip()
                     text_counts[s_val] = text_counts.get(s_val, 0) + 1
 
-            # Ensure unattempted matches missing rows if an attempt lacked a row
-            if cohort_size > len(q_rows):
+            # Ensure unattempted matches missing rows if a non-pooled attempt lacked a row
+            if not is_pooled_sec and cohort_size > len(q_rows):
                 unatt_cnt += (cohort_size - len(q_rows))
 
             correct_ans = q["correct_answer"]
@@ -1597,7 +1988,7 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
                             "option_id": oid,
                             "text": o["text"],
                             "count": cnt,
-                            "pct": round((cnt / cohort_size) * 100, 1) if cohort_size > 0 else 0.0,
+                            "pct": round((cnt / q_cohort) * 100, 1) if q_cohort > 0 else 0.0,
                             "is_correct": oid in correct_id_set,
                         }
                     )
@@ -1608,7 +1999,7 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
                         "option_id": "Correct",
                         "text": corr_disp,
                         "count": corr_cnt,
-                        "pct": round((corr_cnt / cohort_size) * 100, 1) if cohort_size > 0 else 0.0,
+                        "pct": round((corr_cnt / q_cohort) * 100, 1) if q_cohort > 0 else 0.0,
                         "is_correct": True,
                     }
                 )
@@ -1621,7 +2012,7 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
                             "option_id": "Typed",
                             "text": val,
                             "count": cnt,
-                            "pct": round((cnt / cohort_size) * 100, 1) if cohort_size > 0 else 0.0,
+                            "pct": round((cnt / q_cohort) * 100, 1) if q_cohort > 0 else 0.0,
                             "is_correct": False,
                         }
                     )
@@ -1641,7 +2032,7 @@ def build_exam_question_analysis(conn, exam: dict, attempt_ids: list[int]) -> li
                     "correct_count": corr_cnt,
                     "incorrect_count": inc_cnt,
                     "unattempted_count": unatt_cnt,
-                    "cohort_size": cohort_size,
+                    "cohort_size": q_cohort,
                     "avg_time_seconds": round(sum(times) / len(times), 1) if times else 0.0,
                 }
             )
@@ -1668,10 +2059,18 @@ def get_attempt_concise_for_admin(conn, attempt_id: int) -> dict | None:
     ans_rows = conn.execute("SELECT * FROM attempt_answers WHERE attempt_id = ?", (attempt_id,)).fetchall()
     ans_map = {r["question_id"]: r for r in ans_rows}
 
+    q_order = json.loads(attempt["question_order_json"] or "{}")
     rows = []
     q_num = 0
     for sec in exam["sections"]:
-        for q in sec["questions"]:
+        sec_key = str(sec["id"])
+        has_sec_order = sec_key in q_order
+        drawn_set = set(q_order.get(sec_key) or [])
+        questions_in_sec = [
+            q for q in sec["questions"]
+            if (not has_sec_order or q["id"] in drawn_set)
+        ]
+        for q in questions_in_sec:
             q_num += 1
             ar = ans_map.get(q["id"])
             user_ans = json.loads(ar["user_answer_json"]) if (ar and ar["user_answer_json"] is not None) else None

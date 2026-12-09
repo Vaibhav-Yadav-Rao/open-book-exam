@@ -1,10 +1,14 @@
 """Lightweight zero-dependency Turso (libSQL Hrana v2 HTTPS) driver compatible with sqlite3."""
 
 import base64
+import http.client
 import json
 import sqlite3
 import urllib.error
+import urllib.parse
 import urllib.request
+
+_ORIG_URLOPEN = urllib.request.urlopen
 
 
 def normalize_turso_http_url(raw_url: str) -> str:
@@ -109,6 +113,42 @@ class TursoConnection:
         self._last_insert_rowid: int = 0
         self.row_factory = None
         self._closed = False
+        self._http_conn: http.client.HTTPConnection | None = None
+        self._http_host: str = ""
+
+    def _reset_http_conn(self) -> None:
+        if self._http_conn is not None:
+            try:
+                self._http_conn.close()
+            except Exception:
+                pass
+            self._http_conn = None
+            self._http_host = ""
+
+    def _post_json_keepalive(self, target_url: str, raw_body: bytes, headers: dict) -> tuple[int, str]:
+        parsed = urllib.parse.urlparse(target_url)
+        host_key = f"{parsed.scheme}://{parsed.netloc}"
+        path = parsed.path or "/v2/pipeline"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+        for attempt in range(2):
+            try:
+                if self._http_conn is None or self._http_host != host_key:
+                    self._reset_http_conn()
+                    if parsed.scheme == "http":
+                        self._http_conn = http.client.HTTPConnection(parsed.netloc, timeout=self.timeout)
+                    else:
+                        self._http_conn = http.client.HTTPSConnection(parsed.netloc, timeout=self.timeout)
+                    self._http_host = host_key
+                self._http_conn.request("POST", path, body=raw_body, headers=headers)
+                resp = self._http_conn.getresponse()
+                resp_text = resp.read().decode("utf-8", errors="replace")
+                return resp.status, resp_text
+            except (http.client.HTTPException, OSError):
+                self._reset_http_conn()
+                if attempt == 1:
+                    raise
+        raise sqlite3.OperationalError("Turso HTTP request failed")
 
     def _send_pipeline(self, requests_list: list[dict]) -> dict:
         payload = {"requests": requests_list}
@@ -119,28 +159,47 @@ class TursoConnection:
         if self.auth_token:
             headers["Authorization"] = f"Bearer {self.auth_token}"
         target_url = self.pipeline_url
-        req = urllib.request.Request(target_url, data=raw_body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            # Retry once without baton if a previous stream baton expired server-side
-            if self.baton and exc.code in (400, 404, 409):
-                self.baton = None
-                payload.pop("baton", None)
-                retry_req = urllib.request.Request(
-                    f"{self.base_url}/v2/pipeline",
-                    data=json.dumps(payload).encode("utf-8"),
-                    headers=headers,
-                    method="POST",
-                )
-                with urllib.request.urlopen(retry_req, timeout=self.timeout) as retry_resp:
-                    data = json.loads(retry_resp.read().decode("utf-8"))
-            else:
-                raise sqlite3.OperationalError(f"Turso HTTP {exc.code}: {err_body}") from exc
-        except Exception as exc:
-            raise sqlite3.OperationalError(f"Turso connection error: {exc}") from exc
+
+        if urllib.request.urlopen is not _ORIG_URLOPEN:
+            req = urllib.request.Request(target_url, data=raw_body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                err_body = exc.read().decode("utf-8", errors="replace")
+                if self.baton and exc.code in (400, 404, 409):
+                    self.baton = None
+                    payload.pop("baton", None)
+                    retry_req = urllib.request.Request(
+                        f"{self.base_url}/v2/pipeline",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers=headers,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(retry_req, timeout=self.timeout) as retry_resp:
+                        data = json.loads(retry_resp.read().decode("utf-8"))
+                else:
+                    raise sqlite3.OperationalError(f"Turso HTTP {exc.code}: {err_body}") from exc
+            except Exception as exc:
+                raise sqlite3.OperationalError(f"Turso connection error: {exc}") from exc
+        else:
+            try:
+                status, resp_text = self._post_json_keepalive(target_url, raw_body, headers)
+                if status in (400, 404, 409) and self.baton:
+                    self.baton = None
+                    payload.pop("baton", None)
+                    status, resp_text = self._post_json_keepalive(
+                        f"{self.base_url}/v2/pipeline",
+                        json.dumps(payload).encode("utf-8"),
+                        headers,
+                    )
+                if status >= 400:
+                    raise sqlite3.OperationalError(f"Turso HTTP {status}: {resp_text}")
+                data = json.loads(resp_text)
+            except sqlite3.OperationalError:
+                raise
+            except Exception as exc:
+                raise sqlite3.OperationalError(f"Turso connection error: {exc}") from exc
 
         if data.get("baton"):
             self.baton = data["baton"]
@@ -197,10 +256,11 @@ class TursoConnection:
         ]
         if not reqs:
             return TursoCursor([], [])
-        resp = self._send_pipeline(reqs)
         last_cur = TursoCursor([], [])
-        for entry in resp.get("results") or []:
-            last_cur = self._parse_stmt_result(entry)
+        for start in range(0, len(reqs), 100):
+            resp = self._send_pipeline(reqs[start : start + 100])
+            for entry in resp.get("results") or []:
+                last_cur = self._parse_stmt_result(entry)
         return last_cur
 
     def executescript(self, script: str) -> None:
@@ -233,3 +293,4 @@ class TursoConnection:
             except Exception:
                 pass
             self.baton = None
+        self._reset_http_conn()

@@ -10,13 +10,21 @@
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" href="/favicon.png" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/css/styles.css?v=4" />
+  <link rel="stylesheet" href="/css/styles.css?v=6" />
 </head>
 <body>
   <div class="top-loading-bar" id="top-loading-bar" aria-hidden="true"></div>
-  <div class="global-loading-pill hidden" id="global-loading-pill" role="status" aria-live="polite">
-    <span class="btn-spinner"></span>
-    <span id="global-loading-text">Working...</span>
+  <div class="global-loading-overlay hidden" id="global-loading-overlay" role="dialog" aria-modal="true" aria-live="polite" aria-busy="true">
+    <div class="global-loading-card">
+      <div class="loading-orbital">
+        <span class="loading-ring loading-ring-outer"></span>
+        <span class="loading-ring loading-ring-inner"></span>
+        <span class="loading-core-dot"></span>
+      </div>
+      <div class="global-loading-title" id="global-loading-text">Processing...</div>
+      <div class="global-loading-sub" id="global-loading-sub">Please wait — syncing securely with the exam engine</div>
+      <div class="loading-track-bar"><span class="loading-track-fill"></span></div>
+    </div>
   </div>
   <div class="bg-grid"></div>
   <div class="bg-glow bg-glow-1"></div>
@@ -110,7 +118,7 @@
           <span class="gradient-text">Built for Open Book Intelligence.</span>
         </h1>
         <p class="hero-subtitle">
-          Open Book Exam delivers bilingual (English &amp; Hindi), randomized multi-section objective examinations with fullscreen proctoring, adaptive per-section timers, live candidate monitoring, unlimited practice drills, and structured bulk import in JSON, CSV, and TXT.
+          Open Book Exam delivers bilingual (English &amp; Hindi), randomized multi-section objective examinations with fullscreen proctoring, adaptive per-section timers, live candidate monitoring, unlimited practice drills, and structured JSON bulk import with diagrams, code, and math.
         </p>
         <div class="hero-cta">
           <button class="btn btn-primary btn-lg" id="hero-explore-btn">Browse Live Exams</button>
@@ -352,9 +360,9 @@
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/js/api.js?v=4"></script>
-  <script src="/js/student.js?v=4"></script>
-  <script src="/js/admin.js?v=4"></script>
-  <script src="/js/app.js?v=4"></script>
+  <script src="/js/api.js?v=6"></script>
+  <script src="/js/student.js?v=6"></script>
+  <script src="/js/admin.js?v=6"></script>
+  <script src="/js/app.js?v=6"></script>
 </body>
 </html>

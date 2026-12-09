@@ -56,16 +56,26 @@ def init_db(db_path: str | None = None) -> None:
     conn = get_connection(db_path)
     try:
         if isinstance(conn, TursoConnection):
-            # Fast-path cold starts on already-initialized Turso databases
+            # Fast-path cold starts on already-initialized & migrated Turso databases
             try:
                 has_revoked = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_tokens'"
                 ).fetchone()
                 if has_revoked:
-                    ex_cnt = conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0]
-                    adm_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
-                    if ex_cnt > 0 and adm_cnt > 0:
-                        return
+                    q_cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
+                    sec_cols = {r[1] for r in conn.execute("PRAGMA table_info(sections)").fetchall()}
+                    att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+                    if (
+                        "image_url" in q_cols
+                        and "questions_to_serve" in sec_cols
+                        and "paused_seconds" in att_cols
+                        and "section_started_at" in att_cols
+                        and "current_question_index" in att_cols
+                    ):
+                        ex_cnt = conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0]
+                        adm_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
+                        if ex_cnt > 0 and adm_cnt > 0:
+                            return
             except Exception:
                 pass
         conn.executescript(
@@ -128,7 +138,8 @@ def init_db(db_path: str | None = None) -> None:
                 order_index INTEGER NOT NULL DEFAULT 0,
                 time_limit_seconds INTEGER NOT NULL DEFAULT 0,
                 marks_per_question REAL NOT NULL DEFAULT 1.0,
-                negative_marks REAL NOT NULL DEFAULT 0.0
+                negative_marks REAL NOT NULL DEFAULT 0.0,
+                questions_to_serve INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS questions (
@@ -148,6 +159,7 @@ def init_db(db_path: str | None = None) -> None:
                 prompt_alt TEXT DEFAULT '',
                 options_alt_json TEXT DEFAULT '[]',
                 solution_alt TEXT DEFAULT '',
+                image_url TEXT DEFAULT '',
                 created_at TEXT NOT NULL
             );
 
@@ -181,7 +193,11 @@ def init_db(db_path: str | None = None) -> None:
                 freeze_reason TEXT DEFAULT '',
                 frozen_at TEXT,
                 resume_count INTEGER NOT NULL DEFAULT 0,
-                current_section_index INTEGER NOT NULL DEFAULT 0
+                current_section_index INTEGER NOT NULL DEFAULT 0,
+                current_question_index INTEGER NOT NULL DEFAULT 0,
+                paused_seconds INTEGER NOT NULL DEFAULT 0,
+                section_started_at TEXT,
+                section_paused_seconds INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS exam_user_attempt_limits (
@@ -251,6 +267,18 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE attempts ADD COLUMN resume_count INTEGER NOT NULL DEFAULT 0")
     if "current_section_index" not in att_cols:
         conn.execute("ALTER TABLE attempts ADD COLUMN current_section_index INTEGER NOT NULL DEFAULT 0")
+    if "current_question_index" not in att_cols:
+        conn.execute("ALTER TABLE attempts ADD COLUMN current_question_index INTEGER NOT NULL DEFAULT 0")
+    if "paused_seconds" not in att_cols:
+        conn.execute("ALTER TABLE attempts ADD COLUMN paused_seconds INTEGER NOT NULL DEFAULT 0")
+    if "section_started_at" not in att_cols:
+        conn.execute("ALTER TABLE attempts ADD COLUMN section_started_at TEXT")
+    if "section_paused_seconds" not in att_cols:
+        conn.execute("ALTER TABLE attempts ADD COLUMN section_paused_seconds INTEGER NOT NULL DEFAULT 0")
+
+    sec_cols = {r[1] for r in conn.execute("PRAGMA table_info(sections)").fetchall()}
+    if "questions_to_serve" not in sec_cols:
+        conn.execute("ALTER TABLE sections ADD COLUMN questions_to_serve INTEGER NOT NULL DEFAULT 0")
 
     q_cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
     if "secondary_language" not in q_cols:
@@ -261,6 +289,8 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE questions ADD COLUMN options_alt_json TEXT DEFAULT '[]'")
     if "solution_alt" not in q_cols:
         conn.execute("ALTER TABLE questions ADD COLUMN solution_alt TEXT DEFAULT ''")
+    if "image_url" not in q_cols:
+        conn.execute("ALTER TABLE questions ADD COLUMN image_url TEXT DEFAULT ''")
 
     conn.execute(
         """

@@ -671,7 +671,7 @@ function getUserGuideContent(guideRole = "student") {
         </ul>
         <h4>3. Bulk Import &amp; Download Question Paper JSON</h4>
         <ul>
-          <li><strong>Bulk Import Studio:</strong> Upload or paste structured <code>JSON</code>, <code>CSV</code>, or <code>TXT</code> payloads, click <em>Validate &amp; Preview</em>, then <em>Commit Import</em>.</li>
+          <li><strong>Bulk Import Studio:</strong> Upload or paste structured <code>JSON</code> payloads (including embedded diagrams, code blocks, math, and random pool sizes), click <em>Validate &amp; Preview</em>, then <em>Commit Import</em>.</li>
           <li><strong>Download Question Paper (JSON):</strong> In <em>Exams &amp; Builder</em> or inside any Exam Builder page, click <strong>JSON &darr; / Download JSON</strong> to export the complete exam (sections, questions, answers, solutions, and bilingual text) in re-importable JSON format.</li>
         </ul>
         <h4>4. Attempt Limits, Live Monitor &amp; Proctoring</h4>

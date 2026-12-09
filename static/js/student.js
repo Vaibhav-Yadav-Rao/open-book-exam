@@ -4,6 +4,135 @@ let ExamSession = null;
 let RunnerTimerHandle = null;
 let FreezePollHandle = null;
 let FreezeClockHandle = null;
+let LastSolutionFilter = "all";
+let LastSolutionSectionFilter = "all";
+let _OfflineFlushBound = false;
+
+function _draftStorageKey(attemptId) {
+  return attemptId ? `openbook_draft_${attemptId}` : null;
+}
+
+function saveLocalDraftBackup(synced = false) {
+  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId) return;
+  const key = _draftStorageKey(ExamSession.attemptId);
+  if (!key) return;
+  try {
+    localStorage.setItem(
+      key,
+      JSON.stringify({
+        attemptId: ExamSession.attemptId,
+        examId: ExamSession.exam?.id,
+        answers: ExamSession.answers || {},
+        reviewFlags: ExamSession.reviewFlags || {},
+        questionTimes: ExamSession.questionTimes || {},
+        sectionTimes: ExamSession.sectionTimes || {},
+        totalElapsed: ExamSession.totalElapsed || 0,
+        activeSecIdx: ExamSession.activeSecIdx || 0,
+        activeQIdx: ExamSession.activeQIdx || 0,
+        proctorWarnings: ExamSession.proctorWarnings || 0,
+        synced: Boolean(synced),
+        updatedAt: Date.now(),
+      })
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function readLocalDraftBackup(attemptId) {
+  const key = _draftStorageKey(attemptId);
+  if (!key) return null;
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function clearLocalDraftBackup(attemptId) {
+  const key = _draftStorageKey(attemptId);
+  if (!key) return;
+  try {
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore
+  }
+}
+
+function updateRunnerSyncBadge(status = "synced") {
+  if (!ExamSession) return;
+  ExamSession.syncStatus = status;
+  const el = document.getElementById("runner-sync-badge");
+  if (!el) return;
+  if (ExamSession.practiceMode) {
+    el.className = "badge badge-indigo";
+    el.textContent = "Practice Local";
+    return;
+  }
+  if (status === "offline") {
+    el.className = "badge badge-amber";
+    el.textContent = navigator.onLine ? "Saved Locally • Sync Pending" : "Offline • Backed Up Locally";
+  } else if (status === "syncing") {
+    el.className = "badge badge-cyan";
+    el.textContent = "Syncing...";
+  } else {
+    el.className = "badge badge-emerald";
+    el.textContent = "Cloud Synced";
+  }
+}
+
+function _flushDraftWithKeepalive() {
+  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId || ExamSession.submitting) return;
+  saveLocalDraftBackup(false);
+  if (!window.AppState.token) return;
+  try {
+    fetch(`/api/attempts/${ExamSession.attemptId}/save`, {
+      method: "POST",
+      keepalive: true,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${window.AppState.token}`,
+      },
+      body: JSON.stringify({
+        answers: ExamSession.answers,
+        review_flags: ExamSession.reviewFlags,
+        question_times: ExamSession.questionTimes,
+        section_times: ExamSession.sectionTimes,
+        total_time_spent_seconds: ExamSession.totalElapsed,
+        proctor_warnings: ExamSession.proctorWarnings || 0,
+        current_section_index: ExamSession.activeSecIdx || 0,
+        current_question_index: ExamSession.activeQIdx || 0,
+      }),
+    }).catch(() => {});
+  } catch {
+    // Ignore
+  }
+}
+
+function ensureOfflineSyncListeners() {
+  if (_OfflineFlushBound || typeof window === "undefined") return;
+  _OfflineFlushBound = true;
+  window.addEventListener("online", () => {
+    if (ExamSession && !ExamSession.practiceMode && ExamSession.attemptId) {
+      updateRunnerSyncBadge("syncing");
+      saveRunnerProgressSilent().then((ok) => {
+        if (ok) showToast("Connection restored — answers synced to cloud.", "success");
+      });
+    }
+  });
+  window.addEventListener("offline", () => {
+    if (ExamSession && !ExamSession.practiceMode) {
+      saveLocalDraftBackup(false);
+      updateRunnerSyncBadge("offline");
+      showToast("Network offline — answers are safely backed up on this device.", "info");
+    }
+  });
+  window.addEventListener("pagehide", _flushDraftWithKeepalive);
+}
+
 let ProctorState = {
   awayStartMs: null,
   awayReason: "",
@@ -307,7 +436,10 @@ async function triggerProctorFreeze(reason) {
       section_times: ExamSession.sectionTimes,
       total_time_spent_seconds: ExamSession.totalElapsed,
       proctor_warnings: ExamSession.proctorWarnings || 1,
+      current_section_index: ExamSession.activeSecIdx || 0,
+      current_question_index: ExamSession.activeQIdx || 0,
     });
+    saveLocalDraftBackup(true);
     showFrozenLockScreen(st);
   } catch (err) {
     showToast(err.message, "error");
@@ -390,13 +522,20 @@ function showFrozenLockScreen(st) {
           if (!ExamSession) return;
           ExamSession.frozen = false;
           ExamSession.proctorWarnings = 0;
-          ExamSession.totalElapsed = live.total_time_spent_seconds;
+          ExamSession.totalElapsed = Number(live.total_time_spent_seconds ?? ExamSession.totalElapsed);
           ExamSession.sectionTimes = live.section_time_spent || ExamSession.sectionTimes;
+          if (live.current_section_index !== undefined && live.current_section_index !== null) {
+            ExamSession.activeSecIdx = Number(live.current_section_index);
+          }
+          if (live.current_question_index !== undefined && live.current_question_index !== null) {
+            ExamSession.activeQIdx = Number(live.current_question_index);
+          }
+          saveLocalDraftBackup(true);
           overlay.classList.add("hidden");
           renderExamRunner();
           startRunnerTicker();
           startProctoringListeners();
-          showToast("Exam resumed with exact remaining time & answers!", "success");
+          showToast("Exam resumed from exact point where left!", "success");
         };
       }
     } catch {
@@ -856,6 +995,14 @@ async function startExamAttempt(examId, forceNew = false) {
     stopRunnerTimer();
     await ensureFullscreenBeforeExam();
     const data = await apiRequest("POST", `/api/exams/${examId}/start`, { force_new: forceNew });
+    if (data.auto_submitted && data.result) {
+      await exitFullscreenSafely();
+      clearLocalDraftBackup(data.attempt_id);
+      showToast(data.auto_submitted_reason || "Exam timer expired on server.", "info");
+      renderResultReport(data.result);
+      navigateTo("result");
+      return;
+    }
     const exam = data.exam;
 
     const answers = {};
@@ -883,14 +1030,57 @@ async function startExamAttempt(examId, forceNew = false) {
       sectionTimes,
       totalElapsed: data.total_time_spent_seconds || 0,
       activeSecIdx: data.current_section_index || 0,
-      activeQIdx: 0,
+      activeQIdx: data.current_question_index || 0,
       activeLanguage: "primary",
       lockedSections: new Set(),
       proctorWarnings: data.proctor_warnings || 0,
       frozen: Boolean(data.is_frozen),
       submitting: false,
       mobilePaletteOpen: false,
+      syncStatus: navigator.onLine ? "synced" : "offline",
     };
+
+    const localDraft = readLocalDraftBackup(data.attempt_id);
+    if (localDraft && !localDraft.synced && !data.is_frozen) {
+      let mergedAny = false;
+      Object.entries(localDraft.answers || {}).forEach(([qk, val]) => {
+        if (val !== null && val !== undefined && val !== "" && !(Array.isArray(val) && val.length === 0)) {
+          ExamSession.answers[qk] = val;
+          mergedAny = true;
+        }
+      });
+      Object.entries(localDraft.reviewFlags || {}).forEach(([qk, val]) => {
+        if (val) ExamSession.reviewFlags[qk] = true;
+      });
+      Object.entries(localDraft.questionTimes || {}).forEach(([qk, val]) => {
+        const localT = Number(val || 0);
+        const srvT = Number(ExamSession.questionTimes[qk] || 0);
+        if (localT > srvT) ExamSession.questionTimes[qk] = localT;
+      });
+      Object.entries(localDraft.sectionTimes || {}).forEach(([sk, val]) => {
+        const localT = Number(val || 0);
+        const srvT = Number(ExamSession.sectionTimes[sk] || 0);
+        if (localT > srvT) ExamSession.sectionTimes[sk] = localT;
+      });
+      if (Number(localDraft.totalElapsed || 0) > ExamSession.totalElapsed) {
+        ExamSession.totalElapsed = Number(localDraft.totalElapsed);
+      }
+      if (Number(localDraft.activeSecIdx || 0) > ExamSession.activeSecIdx) {
+        ExamSession.activeSecIdx = Number(localDraft.activeSecIdx);
+        ExamSession.activeQIdx = Number(localDraft.activeQIdx || 0);
+      } else if (Number(localDraft.activeSecIdx || 0) === ExamSession.activeSecIdx && Number(localDraft.activeQIdx || 0) > ExamSession.activeQIdx) {
+        ExamSession.activeQIdx = Number(localDraft.activeQIdx);
+      }
+      if (Number(localDraft.proctorWarnings || 0) > (ExamSession.proctorWarnings || 0)) {
+        ExamSession.proctorWarnings = Number(localDraft.proctorWarnings);
+      }
+      if (mergedAny) {
+        ExamSession.syncStatus = "offline";
+        showToast("Recovered unsynced local backup from previous session.", "info");
+      }
+    }
+    ensureOfflineSyncListeners();
+    saveLocalDraftBackup(ExamSession.syncStatus === "synced");
 
     // Enforce forward-only section locks on resume
     for (let i = 0; i < ExamSession.activeSecIdx; i++) {
@@ -955,6 +1145,7 @@ function startRunnerTicker() {
     }
 
     updateTimerDisplay();
+    saveLocalDraftBackup(ExamSession.syncStatus === "synced");
 
     autoSaveCounter += 1;
     if (autoSaveCounter >= 5) {
@@ -1027,9 +1218,11 @@ function updateTimerDisplay() {
 }
 
 async function saveRunnerProgressSilent() {
-  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId) return;
+  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId || ExamSession.submitting || ExamSession.frozen) return false;
+  saveLocalDraftBackup(false);
+  updateRunnerSyncBadge("syncing");
   try {
-    await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/save`, {
+    const res = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/save`, {
       answers: ExamSession.answers,
       review_flags: ExamSession.reviewFlags,
       question_times: ExamSession.questionTimes,
@@ -1037,9 +1230,49 @@ async function saveRunnerProgressSilent() {
       total_time_spent_seconds: ExamSession.totalElapsed,
       proctor_warnings: ExamSession.proctorWarnings || 0,
       current_section_index: ExamSession.activeSecIdx || 0,
+      current_question_index: ExamSession.activeQIdx || 0,
     });
-  } catch {
-    // Silent autosave
+    if (res && typeof res.total_time_spent_seconds === "number" && res.total_time_spent_seconds > ExamSession.totalElapsed) {
+      ExamSession.totalElapsed = res.total_time_spent_seconds;
+      updateTimerDisplay();
+    }
+    if (res && res.server_time_expired) {
+      showToast("Server exam timer expired — submitting your answers...", "info");
+      await finalizeExamSubmission(true, "Auto-submitted: Server exam timer expired");
+      return true;
+    }
+    saveLocalDraftBackup(true);
+    updateRunnerSyncBadge("synced");
+    return true;
+  } catch (err) {
+    if (err && err.status === 403 && /frozen/i.test(err.message || "")) {
+      try {
+        const live = await apiRequest("GET", `/api/attempts/${ExamSession.attemptId}/status`, null, { silent: true });
+        if (live.status === "submitted") {
+          const finId = ExamSession.attemptId;
+          ExamSession = null;
+          stopRunnerTimer();
+          await exitFullscreenSafely();
+          await viewAttemptResult(finId);
+          return false;
+        }
+        if (live.is_frozen) {
+          ExamSession.frozen = true;
+          if (RunnerTimerHandle) {
+            clearInterval(RunnerTimerHandle);
+            RunnerTimerHandle = null;
+          }
+          stopProctoringListeners();
+          showFrozenLockScreen(live);
+          return false;
+        }
+      } catch {
+        // Fallback to offline status below
+      }
+    }
+    saveLocalDraftBackup(false);
+    updateRunnerSyncBadge("offline");
+    return false;
   }
 }
 
@@ -1099,7 +1332,7 @@ function renderExamRunner() {
           return `
             <div class="option-item ${isSelected ? "selected" : ""}" onclick="selectSingleOptionByIdx(${idx})">
               <div class="option-key">${displayKey}</div>
-              <div>${escapeHtml(optText)}</div>
+              <div>${renderRichInline(optText)}</div>
             </div>
           `;
         })
@@ -1117,7 +1350,7 @@ function renderExamRunner() {
           return `
             <div class="option-item ${isSelected ? "selected" : ""}" onclick="toggleMultiOptionByIdx(${idx})">
               <div class="option-key">${isSelected ? "&#10003;" : displayKey}</div>
-              <div>${escapeHtml(optText)}</div>
+              <div>${renderRichInline(optText)}</div>
             </div>
           `;
         })
@@ -1168,6 +1401,14 @@ function renderExamRunner() {
     : pw > 0
     ? `<span class="badge badge-rose" id="runner-proctor-badge">Proctor Warning: ${pw}/1 (Final)</span>`
     : `<span class="badge badge-emerald" id="runner-proctor-badge">Proctoring Active</span>`;
+  const syncStatus = ExamSession.syncStatus || (navigator.onLine ? "synced" : "offline");
+  const syncBadgeHtml = ExamSession.practiceMode
+    ? `<span class="badge badge-indigo" id="runner-sync-badge">Practice Local</span>`
+    : syncStatus === "offline"
+    ? `<span class="badge badge-amber" id="runner-sync-badge">${navigator.onLine ? "Saved Locally • Sync Pending" : "Offline • Backed Up Locally"}</span>`
+    : syncStatus === "syncing"
+    ? `<span class="badge badge-cyan" id="runner-sync-badge">Syncing...</span>`
+    : `<span class="badge badge-emerald" id="runner-sync-badge">Cloud Synced</span>`;
 
   const answeredInSec = sec.questions.filter((sq) => {
     const a = ExamSession.answers[String(sq.id)];
@@ -1178,7 +1419,7 @@ function renderExamRunner() {
   document.getElementById("exam-runner-content").innerHTML = `
     <div class="runner-topbar">
       <div>
-        <div class="eyebrow">${escapeHtml(exam.subject)} • ${escapeHtml(exam.level)} ${proctorBadgeHtml}</div>
+        <div class="eyebrow">${escapeHtml(exam.subject)} • ${escapeHtml(exam.level)} ${proctorBadgeHtml} ${syncBadgeHtml}</div>
         <strong style="font-size:1.05rem">${escapeHtml(exam.title)}</strong>
       </div>
       <div class="timer-box">
@@ -1216,7 +1457,7 @@ function renderExamRunner() {
             </div>
           </div>
 
-          <div class="q-prompt">${escapeHtml(displayPrompt)}</div>
+          <div class="q-prompt">${renderRichContent(displayPrompt, q.image_url || "")}</div>
           ${inputHtml}
         </div>
 
@@ -1265,6 +1506,8 @@ function selectSingleOptionByIdx(optIdx) {
   const opt = q?.options?.[optIdx];
   if (!opt) return;
   ExamSession.answers[String(q.id)] = opt.id;
+  saveLocalDraftBackup(false);
+  updateRunnerSyncBadge("offline");
   renderExamRunner();
 }
 
@@ -1280,6 +1523,8 @@ function toggleMultiOptionByIdx(optIdx) {
   if (idx >= 0) cur.splice(idx, 1);
   else cur.push(optId);
   ExamSession.answers[qk] = cur;
+  saveLocalDraftBackup(false);
+  updateRunnerSyncBadge("offline");
   renderExamRunner();
 }
 
@@ -1287,12 +1532,16 @@ function setTextAnswer(val) {
   const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
   const q = sec.questions[ExamSession.activeQIdx];
   ExamSession.answers[String(q.id)] = val;
+  saveLocalDraftBackup(false);
+  updateRunnerSyncBadge("offline");
 }
 
 function clearCurrentAnswer() {
   const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
   const q = sec.questions[ExamSession.activeQIdx];
   delete ExamSession.answers[String(q.id)];
+  saveLocalDraftBackup(false);
+  updateRunnerSyncBadge("offline");
   renderExamRunner();
 }
 
@@ -1301,6 +1550,7 @@ function toggleReviewFlag() {
   const q = sec.questions[ExamSession.activeQIdx];
   const qk = String(q.id);
   ExamSession.reviewFlags[qk] = !ExamSession.reviewFlags[qk];
+  saveLocalDraftBackup(false);
   renderExamRunner();
 }
 
@@ -1427,7 +1677,8 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
       ExamSession = null;
       showToast("Practice session evaluated (not saved to DB).", "success");
     } else {
-      result = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/submit`, {
+      const submittedId = ExamSession.attemptId;
+      result = await apiRequest("POST", `/api/attempts/${submittedId}/submit`, {
         answers: ExamSession.answers,
         review_flags: ExamSession.reviewFlags,
         question_times: ExamSession.questionTimes,
@@ -1436,6 +1687,7 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
         proctor_warnings: pw,
         auto_submitted_reason: autoReason || "",
       });
+      clearLocalDraftBackup(submittedId);
       ExamSession = null;
       if (!auto) {
         showToast("Exam submitted & evaluated!", "success");
@@ -1446,8 +1698,15 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
     renderResultReport(result);
     navigateTo("result");
   } catch (err) {
-    if (ExamSession) ExamSession.submitting = false;
-    showToast(err.message, "error");
+    if (ExamSession) {
+      ExamSession.submitting = false;
+      if (!isPractice) {
+        saveLocalDraftBackup(false);
+        updateRunnerSyncBadge("offline");
+      }
+      startRunnerTicker();
+    }
+    showToast(err.message || "Submission failed. Your answers remain saved locally — please retry.", "error");
   }
 }
 
@@ -1520,12 +1779,23 @@ function renderResultReport(res) {
 
   const backTarget = window.AppState.user?.role === "admin" ? "admin" : "student-dashboard";
 
+  LastSolutionFilter = "all";
+  LastSolutionSectionFilter = "all";
+  const flaggedCount = (res.solutions || []).filter((sol) => sol.is_marked_for_review).length;
+  const secFilterHtml =
+    tu.sections && tu.sections.length > 1
+      ? `<select id="sol-filter-section" class="input-ctrl" onchange="setSolutionSectionFilter(this.value)" aria-label="Filter by section">
+          <option value="all">All Sections</option>
+          ${tu.sections.map((sec) => `<option value="${sec.section_id}">${escapeHtml(sec.title)}</option>`).join("")}
+        </select>`
+      : "";
   document.getElementById("result-content").innerHTML = `
-    <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+    <div class="mb-20 print-hidden" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <button class="btn btn-ghost btn-sm" onclick="navigateTo('${backTarget}')">&larr; Back to Dashboard</button>
-      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+      <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         ${isPractice ? `<span class="badge badge-indigo">PRACTICE SESSION • UNRANKED • NOT SAVED TO DB</span>` : ""}
         <span class="badge badge-indigo">${escapeHtml(res.exam_subject)} • ${escapeHtml(res.exam_target_category || "General")} • ${escapeHtml(res.exam_scope)} • ${escapeHtml(res.exam_level)}</span>
+        <button class="btn btn-outline btn-sm" id="btn-print-scorecard" type="button" onclick="printScorecard()">Print / PDF Scorecard</button>
       </div>
     </div>
 
@@ -1700,19 +1970,21 @@ function renderResultReport(res) {
     }
 
     <!-- Detailed Solutions -->
-    <div class="glass-card">
+    <div class="glass-card" id="result-solutions-card">
       <div class="section-head" style="margin-bottom:16px">
         <div>
           <h3 style="margin:0">Detailed Question Solutions</h3>
           <p class="muted" style="margin:4px 0 0; font-size:0.84rem">Review your answers, official solutions, and peer accuracy per question.</p>
         </div>
-        <div class="filter-bar">
-          <select id="sol-filter-status" class="input-ctrl" onchange="renderSolutionsList()">
-            <option value="all">All Questions</option>
-            <option value="correct">Correct Only</option>
-            <option value="incorrect">Incorrect Only</option>
-            <option value="unattempted">Unattempted Only</option>
-          </select>
+        <div class="filter-bar print-hidden" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+          ${secFilterHtml}
+          <div class="tab-pills sol-filter-pills" id="sol-filter-pills">
+            <button type="button" class="tab-pill active" data-sol-filter="all" onclick="setSolutionFilter('all')">All (${res.solutions.length})</button>
+            <button type="button" class="tab-pill" data-sol-filter="incorrect" onclick="setSolutionFilter('incorrect')">Incorrect (${s.incorrect_count})</button>
+            <button type="button" class="tab-pill" data-sol-filter="correct" onclick="setSolutionFilter('correct')">Correct (${s.correct_count})</button>
+            <button type="button" class="tab-pill" data-sol-filter="unattempted" onclick="setSolutionFilter('unattempted')">Skipped (${s.unattempted_count})</button>
+            ${flaggedCount > 0 ? `<button type="button" class="tab-pill" data-sol-filter="flagged" onclick="setSolutionFilter('flagged')">Flagged (${flaggedCount})</button>` : ""}
+          </div>
         </div>
       </div>
       <div id="solutions-list-container"></div>
@@ -1722,13 +1994,33 @@ function renderResultReport(res) {
   renderSolutionsList();
 }
 
+function setSolutionFilter(filterVal) {
+  LastSolutionFilter = filterVal || "all";
+  document.querySelectorAll("#sol-filter-pills [data-sol-filter]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.solFilter === LastSolutionFilter);
+  });
+  renderSolutionsList();
+}
+
+function setSolutionSectionFilter(secId) {
+  LastSolutionSectionFilter = secId || "all";
+  renderSolutionsList();
+}
+
+function printScorecard() {
+  window.print();
+}
+
 function renderSolutionsList() {
   if (!LastResultData) return;
-  const filter = document.getElementById("sol-filter-status")?.value || "all";
+  const filter = LastSolutionFilter || document.getElementById("sol-filter-status")?.value || "all";
+  const secFilter = LastSolutionSectionFilter || "all";
   const list = LastResultData.solutions.filter((sol) => {
+    if (secFilter !== "all" && String(sol.section_id) !== String(secFilter)) return false;
     if (filter === "correct") return sol.is_correct === 1 || sol.is_correct === 2;
     if (filter === "incorrect") return sol.is_correct === 0;
     if (filter === "unattempted") return sol.is_correct === null;
+    if (filter === "flagged") return Boolean(sol.is_marked_for_review);
     return true;
   });
 
@@ -1786,7 +2078,7 @@ function renderSolutionsList() {
             ${displayedOptions
               .map(
                 (o) =>
-                  `<span class="sec-chip"><strong>${escapeHtml(o.displayId)}:</strong> ${escapeHtml(o.text)}</span>`
+                  `<span class="sec-chip"><strong>${escapeHtml(o.displayId)}:</strong> ${renderRichInline(o.text)}</span>`
               )
               .join("")}
           </div>`
@@ -1808,7 +2100,7 @@ function renderSolutionsList() {
               }
             </div>
           </div>
-          <div style="font-weight:500; margin-bottom:10px; white-space:pre-wrap">${escapeHtml(sol.prompt)}</div>
+          <div style="font-weight:500; margin-bottom:10px;">${renderRichContent(sol.prompt, sol.image_url || "")}</div>
           ${optsHtml}
           <div style="display:flex; gap:20px; flex-wrap:wrap; font-size:0.88rem;">
             <div>Your Answer: <strong class="mono">${escapeHtml(fmtAns(sol.user_answer))}</strong></div>
@@ -1816,7 +2108,7 @@ function renderSolutionsList() {
           </div>
           ${
             sol.solution
-              ? `<div class="solution-box"><strong>Solution:</strong> ${escapeHtml(sol.solution)}</div>`
+              ? `<div class="solution-box"><strong>Solution:</strong><div style="margin-top:4px">${renderRichContent(sol.solution)}</div></div>`
               : ""
           }
         </div>

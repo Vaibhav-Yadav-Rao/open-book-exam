@@ -65,28 +65,39 @@ if (typeof document !== "undefined") {
 
 function _inferLoadingText(method, path) {
   if (path.includes("/auth/")) return "Authenticating...";
-  if (path.includes("/submit") || path.includes("/evaluate")) return "Submitting answers...";
-  if (path.includes("/import/")) return "Processing import...";
-  if (path.includes("/export")) return "Preparing JSON download...";
-  if (path.includes("/analytics")) return "Loading analytics...";
-  if (method === "GET") return "Loading...";
-  if (method === "DELETE") return "Deleting...";
-  return "Saving changes...";
+  if (path.includes("/submit") || path.includes("/evaluate")) return "Submitting & Grading Answers...";
+  if (path.includes("/start")) return "Preparing Exam Session...";
+  if (path.includes("/clone")) return "Cloning Exam Blueprint...";
+  if (path.includes("/import/")) return "Processing JSON Import...";
+  if (path.includes("/export")) return "Preparing JSON Download...";
+  if (path.includes("/analytics")) return "Loading Analytics...";
+  if (method === "GET") return "Loading Data...";
+  if (method === "DELETE") return "Deleting Record...";
+  return "Saving Changes...";
 }
 
-function _beginUiLoading(labelText) {
+function _beginUiLoading(labelText, immediateCard = false) {
   _activeReqCount += 1;
   const bar = document.getElementById("top-loading-bar");
   if (bar) bar.classList.add("active");
+  const overlay = document.getElementById("global-loading-overlay");
+  if (overlay) {
+    overlay.classList.remove("hidden");
+    overlay.classList.add("blocking");
+    if (immediateCard) {
+      overlay.classList.add("visible-card");
+    }
+  }
+  document.body?.classList.add("app-loading-locked");
   const txt = document.getElementById("global-loading-text");
   if (txt && labelText) txt.textContent = labelText;
-  if (!_pillDelayTimer) {
+  if (!_pillDelayTimer && !immediateCard) {
     _pillDelayTimer = setTimeout(() => {
       _pillDelayTimer = null;
       if (_activeReqCount > 0) {
-        document.getElementById("global-loading-pill")?.classList.remove("hidden");
+        document.getElementById("global-loading-overlay")?.classList.add("visible-card");
       }
-    }, 180);
+    }, 100);
   }
 }
 
@@ -98,7 +109,12 @@ function _endUiLoading() {
       _pillDelayTimer = null;
     }
     document.getElementById("top-loading-bar")?.classList.remove("active");
-    document.getElementById("global-loading-pill")?.classList.add("hidden");
+    const overlay = document.getElementById("global-loading-overlay");
+    if (overlay) {
+      overlay.classList.remove("visible-card", "blocking");
+      overlay.classList.add("hidden");
+    }
+    document.body?.classList.remove("app-loading-locked");
   }
 }
 
@@ -150,7 +166,7 @@ async function apiRequest(method, path, body = null, reqOpts = {}) {
   if (!isSilent) {
     if (mutKey) _inFlightMutations.add(mutKey);
     releaseBtn = _lockTriggerButton();
-    _beginUiLoading(reqOpts.loadingText || _inferLoadingText(method, path));
+    _beginUiLoading(reqOpts.loadingText || _inferLoadingText(method, path), method !== "GET");
   }
 
   try {
@@ -172,7 +188,10 @@ async function apiRequest(method, path, body = null, reqOpts = {}) {
 
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `Request failed (${res.status})`);
+      const err = new Error(data.error || `Request failed (${res.status})`);
+      err.status = res.status;
+      err.data = data;
+      throw err;
     }
     return data;
   } finally {
@@ -321,4 +340,231 @@ function showAlertDialog({
     okBtn.addEventListener("click", onOk);
     modal.classList.remove("hidden");
   });
+}
+
+/* Rich Content Rendering (Diagrams, Code Blocks & Math Formulas - XSS-Safe & Offline) */
+function sanitizeClientImageUrl(rawUrl) {
+  const val = String(rawUrl || "").trim();
+  if (!val || /[<>"'\r\n]/.test(val)) return "";
+  const lower = val.toLowerCase();
+  if (lower.startsWith("javascript:") || lower.startsWith("vbscript:")) return "";
+  if (lower.startsWith("data:")) {
+    if (val.length > 600000) return "";
+    return /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(val)
+      ? val.replace(/\s+/g, "")
+      : "";
+  }
+  if (lower.startsWith("https://") || lower.startsWith("http://")) return val;
+  if (val.startsWith("/") && !val.startsWith("//")) return val;
+  return "";
+}
+
+const _MATH_SYMBOLS = {
+  alpha: "\u03B1",
+  beta: "\u03B2",
+  gamma: "\u03B3",
+  delta: "\u03B4",
+  epsilon: "\u03B5",
+  varepsilon: "\u03B5",
+  theta: "\u03B8",
+  lambda: "\u03BB",
+  mu: "\u03BC",
+  nu: "\u03BD",
+  pi: "\u03C0",
+  rho: "\u03C1",
+  sigma: "\u03C3",
+  tau: "\u03C4",
+  phi: "\u03C6",
+  psi: "\u03C8",
+  omega: "\u03C9",
+  Delta: "\u0394",
+  Theta: "\u0398",
+  Lambda: "\u039B",
+  Sigma: "\u03A3",
+  Omega: "\u03A9",
+  infty: "\u221E",
+  times: "\u00D7",
+  cdot: "\u00B7",
+  div: "\u00F7",
+  pm: "\u00B1",
+  mp: "\u2213",
+  leq: "\u2264",
+  le: "\u2264",
+  geq: "\u2265",
+  ge: "\u2265",
+  neq: "\u2260",
+  ne: "\u2260",
+  approx: "\u2248",
+  equiv: "\u2261",
+  propto: "\u221D",
+  to: "\u2192",
+  rightarrow: "\u2192",
+  leftarrow: "\u2190",
+  Rightarrow: "\u21D2",
+  leftrightarrow: "\u2194",
+  in: "\u2208",
+  notin: "\u2209",
+  subset: "\u2282",
+  subseteq: "\u2286",
+  cup: "\u222A",
+  cap: "\u2229",
+  forall: "\u2200",
+  exists: "\u2203",
+  partial: "\u2202",
+  nabla: "\u2207",
+  int: "\u222B",
+  sum: "\u2211",
+  prod: "\u220F",
+  circ: "\u2218",
+  degree: "\u00B0",
+  therefore: "\u2234",
+  because: "\u2235",
+  angle: "\u2220",
+  perp: "\u22A5",
+  parallel: "\u2225",
+};
+
+function _readBalancedGroup(str, startIdx) {
+  let i = startIdx;
+  while (i < str.length && str[i] === " ") i += 1;
+  if (i >= str.length) return { content: "", nextIdx: i };
+  if (str[i] === "{") {
+    let depth = 1;
+    let cur = "";
+    i += 1;
+    while (i < str.length && depth > 0) {
+      if (str[i] === "{") depth += 1;
+      else if (str[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          i += 1;
+          break;
+        }
+      }
+      cur += str[i];
+      i += 1;
+    }
+    return { content: cur, nextIdx: i };
+  }
+  return { content: str[i], nextIdx: i + 1 };
+}
+
+function _formatMathTokens(rawExpr) {
+  const s = String(rawExpr || "");
+  let out = "";
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (ch === "\\") {
+      const m = s.slice(i + 1).match(/^([A-Za-z]+)/);
+      if (m) {
+        const cmd = m[1];
+        i += 1 + cmd.length;
+        if (cmd === "frac") {
+          const numG = _readBalancedGroup(s, i);
+          const denG = _readBalancedGroup(s, numG.nextIdx);
+          i = denG.nextIdx;
+          out += `<span class="math-frac"><span class="math-frac-num">${_formatMathTokens(numG.content)}</span><span class="math-frac-den">${_formatMathTokens(denG.content)}</span></span>`;
+          continue;
+        }
+        if (cmd === "sqrt") {
+          const argG = _readBalancedGroup(s, i);
+          i = argG.nextIdx;
+          out += `<span class="math-sqrt">&radic;<span class="math-sqrt-body">${_formatMathTokens(argG.content)}</span></span>`;
+          continue;
+        }
+        if (cmd === "text" || cmd === "mathrm" || cmd === "mathbf") {
+          const argG = _readBalancedGroup(s, i);
+          i = argG.nextIdx;
+          out += `<span>${escapeHtml(argG.content)}</span>`;
+          continue;
+        }
+        if (_MATH_SYMBOLS[cmd]) {
+          out += _MATH_SYMBOLS[cmd];
+          continue;
+        }
+        out += escapeHtml(cmd);
+        continue;
+      }
+      if (i + 1 < s.length) {
+        out += escapeHtml(s[i + 1]);
+        i += 2;
+        continue;
+      }
+    }
+    if (ch === "^" || ch === "_") {
+      const tag = ch === "^" ? "sup" : "sub";
+      const grp = _readBalancedGroup(s, i + 1);
+      i = grp.nextIdx;
+      out += `<${tag}>${_formatMathTokens(grp.content)}</${tag}>`;
+      continue;
+    }
+    if (ch === "{" || ch === "}") {
+      i += 1;
+      continue;
+    }
+    out += escapeHtml(ch);
+    i += 1;
+  }
+  return out;
+}
+
+function renderRichInline(text) {
+  const src = String(text ?? "");
+  if (!src) return "";
+  const tokenRe = /(`[^`\n]+`|\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?:\\\$|[^$\n])+?(?<!\s)\$)/g;
+  let html = "";
+  let lastIdx = 0;
+  let match;
+  while ((match = tokenRe.exec(src)) !== null) {
+    if (match.index > lastIdx) {
+      html += escapeHtml(src.slice(lastIdx, match.index)).replace(/\\\$/g, "$");
+    }
+    const tok = match[0];
+    if (tok.startsWith("`")) {
+      html += `<code class="rich-inline-code">${escapeHtml(tok.slice(1, -1))}</code>`;
+    } else if (tok.startsWith("$$")) {
+      const inner = tok.slice(2, -2).trim();
+      html += `<div class="math-block">${_formatMathTokens(inner)}</div>`;
+    } else {
+      const inner = tok.slice(1, -1).replace(/\\\$/g, "$");
+      html += `<span class="math-inline">${_formatMathTokens(inner)}</span>`;
+    }
+    lastIdx = tokenRe.lastIndex;
+  }
+  if (lastIdx < src.length) {
+    html += escapeHtml(src.slice(lastIdx)).replace(/\\\$/g, "$");
+  }
+  return html;
+}
+
+function renderRichContent(text, imageUrl = "") {
+  const src = String(text ?? "");
+  const fenceRe = /```([a-zA-Z0-9_-]*)\n?([\s\S]*?)```/g;
+  let bodyHtml = "";
+  let lastIdx = 0;
+  let m;
+  while ((m = fenceRe.exec(src)) !== null) {
+    if (m.index > lastIdx) {
+      const seg = src.slice(lastIdx, m.index).trim();
+      if (seg) {
+        bodyHtml += `<div class="rich-text-seg">${renderRichInline(seg)}</div>`;
+      }
+    }
+    const lang = m[1] ? ` data-lang="${escapeHtml(m[1])}"` : "";
+    const langTag = m[1] ? `<div class="rich-code-lang">${escapeHtml(m[1])}</div>` : "";
+    bodyHtml += `<pre class="rich-code-block">${langTag}<code${lang}>${escapeHtml(m[2].replace(/\n$/, ""))}</code></pre>`;
+    lastIdx = fenceRe.lastIndex;
+  }
+  if (lastIdx < src.length) {
+    const tail = src.slice(lastIdx);
+    if (tail) {
+      bodyHtml += `<div class="rich-text-seg">${renderRichInline(tail)}</div>`;
+    }
+  }
+  const safeImg = sanitizeClientImageUrl(imageUrl);
+  const imgHtml = safeImg
+    ? `<div class="q-diagram-wrap"><img class="q-diagram-img" src="${escapeHtml(safeImg)}" alt="Question diagram" loading="lazy" /></div>`
+    : "";
+  return `${bodyHtml}${imgHtml}`;
 }

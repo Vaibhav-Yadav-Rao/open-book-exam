@@ -1112,7 +1112,8 @@ ANSWER: A
         st_idx, idx_html, _ = invoke_handler("GET", "/")
         self.assertEqual(st_idx, 200)
         self.assertIn("top-loading-bar", idx_html)
-        self.assertIn("global-loading-pill", idx_html)
+        self.assertIn("global-loading-overlay", idx_html)
+        self.assertIn("loading-orbital", idx_html)
 
         st_api_js, api_js, _ = invoke_handler("GET", "/js/api.js")
         self.assertEqual(st_api_js, 200)
@@ -1123,6 +1124,330 @@ ANSWER: A
         self.assertEqual(st_stu_js, 200)
         self.assertIn("Proceed to Next Section?", stu_js)
         self.assertIn("cannot return", stu_js)
+
+    def test_14_batch_writes_clone_pool_rich_questions_and_export(self):
+        from unittest import mock
+        import turso_db
+
+        # 1. Image URL sanitization blocks XSS/SVG payloads and allows raster PNG data URIs
+        safe_png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+        self.assertEqual(parsers.sanitize_image_url(safe_png), safe_png)
+        self.assertEqual(parsers.sanitize_image_url("https://example.com/diagram.png"), "https://example.com/diagram.png")
+        for bad in (
+            "javascript:alert(1)",
+            "data:image/svg+xml;base64,PHN2Zz4=",
+            "https://example.com/x.png\"><script>",
+        ):
+            with self.assertRaises(parsers.FormatValidationError):
+                parsers.sanitize_image_url(bad)
+
+        st_adm, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm["token"]
+
+        # 2. Bulk import pooled section (serves 2 from 4) + rich code/math/diagram question
+        pooled_payload = {
+            "exam": {
+                "title": "Pooled Physics & Code Exam",
+                "description": "Random pool + rich content test",
+                "subject": "Physics",
+                "scope": "Unit",
+                "level": "Advance",
+                "timing_mode": "overall",
+                "total_time_seconds": 600,
+                "status": "draft",
+            },
+            "sections": [
+                {
+                    "title": "Pool Section",
+                    "question_type": "single_choice",
+                    "marks_per_question": 5,
+                    "negative_marks": 1,
+                    "questions_to_serve": 2,
+                    "questions": [
+                        {
+                            "prompt": "Compute $\\frac{4}{2} + \\sqrt{9}$ and inspect:\n```python\nprint(2 + 3)\n```",
+                            "image_url": safe_png,
+                            "options": ["3", "5", "7", "9"],
+                            "correct_answer": "B",
+                        },
+                        {
+                            "prompt": "Q2: Kinetic energy is $\\frac{1}{2}mv^2$. Unit?",
+                            "options": ["Joule", "Watt", "Newton", "Volt"],
+                            "correct_answer": "A",
+                        },
+                        {
+                            "prompt": "Q3: Speed of light symbol?",
+                            "options": ["c", "g", "h", "k"],
+                            "correct_answer": "A",
+                        },
+                        {
+                            "prompt": "Q4: Planck constant symbol?",
+                            "options": ["G", "h", "e", "R"],
+                            "correct_answer": "B",
+                        },
+                    ],
+                }
+            ],
+        }
+        st_imp, imp_res = self.api(
+            "POST",
+            "/api/admin/import/commit",
+            {"format": "json", "content": json.dumps(pooled_payload)},
+            token=adm_tok,
+        )
+        self.assertEqual(st_imp, 201)
+        src_eid = imp_res["created_exam_id"]
+        self.assertEqual(imp_res["exam"]["sections"][0]["questions_to_serve"], 2)
+        self.assertEqual(imp_res["exam"]["sections"][0]["pool_total_questions"], 4)
+        self.assertEqual(imp_res["exam"]["total_questions"], 2)
+        self.assertEqual(imp_res["exam"]["total_marks"], 10.0)
+        self.assertEqual(imp_res["exam"]["sections"][0]["questions"][0]["image_url"], safe_png)
+
+        # 3. Clone Exam preserves sections, pool count, and image_url as Unpublished draft
+        st_clone, clone_res = self.api("POST", f"/api/admin/exams/{src_eid}/clone", {}, token=adm_tok)
+        self.assertEqual(st_clone, 201)
+        cloned = clone_res["exam"]
+        self.assertEqual(cloned["title"], "Pooled Physics & Code Exam (Copy)")
+        self.assertEqual(cloned["status"], "draft")
+        self.assertEqual(cloned["sections"][0]["questions_to_serve"], 2)
+        self.assertEqual(cloned["sections"][0]["pool_total_questions"], 4)
+        self.assertEqual(cloned["sections"][0]["questions"][0]["image_url"], safe_png)
+
+        # Export preserves questions_to_serve & image_url
+        st_exp, exp_body, _ = invoke_handler("GET", f"/api/admin/exams/{cloned['id']}/export", token=adm_tok)
+        self.assertEqual(st_exp, 200)
+        self.assertEqual(exp_body["sections"][0]["questions_to_serve"], 2)
+        self.assertEqual(exp_body["sections"][0]["questions"][0]["image_url"], safe_png)
+
+        # 4. Make source exam live and attempt by student: serves 2 drawn questions, batches /save & /submit
+        st_live, _ = self.api("PUT", f"/api/admin/exams/{src_eid}", {"status": "live"}, token=adm_tok)
+        self.assertEqual(st_live, 200)
+
+        st_gm, gm = self.api(
+            "POST",
+            "/api/auth/gmail-signup",
+            {"username": "PoolStudent", "gmail": "pool_student@gmail.com", "password": "Password123!"},
+        )
+        self.assertEqual(st_gm, 201)
+        stu_tok = gm["token"]
+
+        st_start, start_res = self.api("POST", f"/api/exams/{src_eid}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_start, 200)
+        drawn_qs = start_res["exam"]["sections"][0]["questions"]
+        self.assertEqual(len(drawn_qs), 2)
+        self.assertEqual(start_res["exam"]["total_questions"], 2)
+        att_id = start_res["attempt_id"]
+
+        correct_map = {q["prompt"][:15]: "B" if "Compute" in q["prompt"] or "Q4" in q["prompt"] else "A" for q in drawn_qs}
+        ans_payload = {str(q["id"]): correct_map[q["prompt"][:15]] for q in drawn_qs}
+
+        st_save, _ = self.api(
+            "POST",
+            f"/api/attempts/{att_id}/save",
+            {
+                "answers": ans_payload,
+                "review_flags": {str(drawn_qs[0]["id"]): True},
+                "question_times": {str(q["id"]): 12 for q in drawn_qs},
+                "total_time_spent_seconds": 24,
+            },
+            token=stu_tok,
+        )
+        self.assertEqual(st_save, 200)
+
+        st_sub, sub_res = self.api(
+            "POST",
+            f"/api/attempts/{att_id}/submit",
+            {
+                "answers": ans_payload,
+                "question_times": {str(q["id"]): 15 for q in drawn_qs},
+                "total_time_spent_seconds": 30,
+            },
+            token=stu_tok,
+        )
+        self.assertEqual(st_sub, 200)
+        self.assertEqual(sub_res["summary"]["max_score"], 10.0)
+        self.assertEqual(sub_res["summary"]["total_score"], 10.0)
+        self.assertEqual(len(sub_res["solutions"]), 2)
+        self.assertTrue(any(sol.get("is_marked_for_review") for sol in sub_res["solutions"]))
+
+        # Section pool count can also be updated via PUT /api/admin/sections/<id>
+        cloned_sec_id = cloned["sections"][0]["id"]
+        st_upd_sec, upd_sec_res = self.api(
+            "PUT",
+            f"/api/admin/sections/{cloned_sec_id}",
+            {"questions_to_serve": 3},
+            token=adm_tok,
+        )
+        self.assertEqual(st_upd_sec, 200)
+        self.assertEqual(upd_sec_res["exam"]["sections"][0]["questions_to_serve"], 3)
+        self.assertEqual(upd_sec_res["exam"]["total_questions"], 3)
+
+        # Concise admin view shows only drawn 2 questions
+        st_con, con_res = self.api("GET", f"/api/admin/attempts/{att_id}/concise", token=adm_tok)
+        self.assertEqual(st_con, 200)
+        self.assertEqual(len(con_res["rows"]), 2)
+
+        # 5. Turso executemany pipelines multiple SQL statements in chunks
+        prev_turso_url = os.environ.get("TURSO_DATABASE_URL")
+        prev_turso_tok = os.environ.get("TURSO_AUTH_TOKEN")
+        try:
+            os.environ["TURSO_DATABASE_URL"] = "libsql://batch-demo.turso.io"
+            os.environ["TURSO_AUTH_TOKEN"] = "tok-batch"
+            batched_sizes = []
+
+            class _FakeBatchResp:
+                def __init__(self, n):
+                    self._raw = json.dumps({
+                        "baton": "b-1",
+                        "results": [{"type": "ok", "response": {"result": {"cols": [], "rows": [], "affected_row_count": 1}}} for _ in range(n)],
+                    }).encode("utf-8")
+                def read(self):
+                    return self._raw
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            def fake_batch_urlopen(req, timeout=12.0):
+                payload = json.loads(req.data.decode("utf-8"))
+                exec_reqs = [r for r in payload["requests"] if r.get("type") == "execute"]
+                if exec_reqs:
+                    batched_sizes.append(len(exec_reqs))
+                return _FakeBatchResp(len(payload["requests"]))
+
+            with mock.patch("turso_db.urllib.request.urlopen", side_effect=fake_batch_urlopen):
+                tconn = database.get_connection()
+                batched_sizes.clear()
+                tconn.executemany("INSERT INTO t(x) VALUES (?)", [(i,) for i in range(125)])
+                tconn.close()
+            self.assertEqual(batched_sizes, [100, 25])
+        finally:
+            if prev_turso_url is not None:
+                os.environ["TURSO_DATABASE_URL"] = prev_turso_url
+            else:
+                os.environ.pop("TURSO_DATABASE_URL", None)
+            if prev_turso_tok is not None:
+                os.environ["TURSO_AUTH_TOKEN"] = prev_turso_tok
+            else:
+                os.environ.pop("TURSO_AUTH_TOKEN", None)
+
+        # 6. Served frontend exposes offline backup, rich rendering, filter pills, print scorecard & clone UI
+        for asset_path, markers in [
+            ("/js/api.js", ["renderRichContent", "sanitizeClientImageUrl", "_formatMathTokens", "global-loading-overlay", "app-loading-locked"]),
+            ("/js/student.js", ["openbook_draft_", "_flushDraftWithKeepalive", "sol-filter-pills", "setSolutionSectionFilter", "printScorecard", "current_question_index"]),
+            ("/js/admin.js", ["cloneExam", "questions_to_serve", "onQuestionDiagramUpload", "Bulk Import Studio (JSON)", "adminFreezeLiveAttempt"]),
+            ("/css/styles.css", [".rich-code-block", ".math-frac", "@media print", ".global-loading-overlay.blocking"]),
+        ]:
+            st_a, body_a, _ = invoke_handler("GET", asset_path)
+            self.assertEqual(st_a, 200)
+            for mk in markers:
+                self.assertIn(mk, body_a, f"{mk} missing in {asset_path}")
+
+    def test_15_server_timer_freeze_resume_position_and_json_import_ui(self):
+        import re
+        from datetime import datetime, timedelta, timezone
+
+        st_adm, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm["token"]
+
+        st_gm, gm = self.api(
+            "POST",
+            "/api/auth/gmail-signup",
+            {"username": "TimerStu", "gmail": "timer_stu@gmail.com", "password": "Password123!"},
+        )
+        self.assertEqual(st_gm, 201)
+        stu_tok = gm["token"]
+
+        # Exam 2 has 900s overall timer; allow unlimited attempts for this test
+        st_lim, _ = self.api("PUT", "/api/admin/exams/2/attempt-limits", {"global_max_attempts": 0}, token=adm_tok)
+        self.assertEqual(st_lim, 200)
+
+        # 1. Start attempt and advance to Q index 1, then simulate 200s wall-clock elapsed while disconnected
+        st_s1, att1 = self.api("POST", "/api/exams/2/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_s1, 200)
+        att1_id = att1["attempt_id"]
+        q0_id = str(att1["exam"]["sections"][0]["questions"][0]["id"])
+        st_sv, sv_res = self.api(
+            "POST",
+            f"/api/attempts/{att1_id}/save",
+            {
+                "answers": {q0_id: "B"},
+                "current_section_index": 0,
+                "current_question_index": 1,
+                "total_time_spent_seconds": 10,
+            },
+            token=stu_tok,
+        )
+        self.assertEqual(st_sv, 200)
+        self.assertTrue(sv_res["ok"])
+
+        conn = database.get_connection(self.db_path)
+        try:
+            t_200_ago = (datetime.now(timezone.utc) - timedelta(seconds=200)).isoformat()
+            conn.execute("UPDATE attempts SET started_at = ? WHERE id = ?", (t_200_ago, att1_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        # Re-open attempt -> server clock enforces ~200s elapsed and restores exact question index 1!
+        st_r1, res1 = self.api("POST", "/api/exams/2/start", {"force_new": False}, token=stu_tok)
+        self.assertEqual(st_r1, 200)
+        self.assertGreaterEqual(res1["total_time_spent_seconds"], 199)
+        self.assertLessEqual(res1["server_remaining_seconds"], 701)
+        self.assertEqual(res1["current_question_index"], 1)
+
+        # 2. Admin freezes attempt -> simulate 180s frozen wait -> Admin resumes -> time starts from exact left-off point (~200s, NOT 380s)
+        st_frz, frz_res = self.api("POST", f"/api/admin/attempts/{att1_id}/freeze", {"reason": "Monitor check"}, token=adm_tok)
+        self.assertEqual(st_frz, 200)
+        self.assertTrue(frz_res["is_frozen"])
+
+        conn = database.get_connection(self.db_path)
+        try:
+            t_380_ago = (datetime.now(timezone.utc) - timedelta(seconds=380)).isoformat()
+            t_180_ago = (datetime.now(timezone.utc) - timedelta(seconds=180)).isoformat()
+            conn.execute(
+                "UPDATE attempts SET started_at = ?, frozen_at = ?, total_time_spent_seconds = 200 WHERE id = ?",
+                (t_380_ago, t_180_ago, att1_id),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_unfrz, unfrz_res = self.api("POST", f"/api/admin/attempts/{att1_id}/resume", {}, token=adm_tok)
+        self.assertEqual(st_unfrz, 200)
+        self.assertFalse(unfrz_res["is_frozen"])
+        self.assertGreaterEqual(unfrz_res["paused_seconds"], 179)
+        self.assertLessEqual(unfrz_res["total_time_spent_seconds"], 205)
+        self.assertEqual(unfrz_res["current_question_index"], 1)
+
+        # 3. If server clock expires while student is disconnected, /start auto-submits & returns graded result
+        conn = database.get_connection(self.db_path)
+        try:
+            t_1200_ago = (datetime.now(timezone.utc) - timedelta(seconds=1200)).isoformat()
+            conn.execute("UPDATE attempts SET started_at = ?, paused_seconds = 0 WHERE id = ?", (t_1200_ago, att1_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_exp, exp_res = self.api("POST", "/api/exams/2/start", {"force_new": False}, token=stu_tok)
+        self.assertEqual(st_exp, 200)
+        self.assertTrue(exp_res["auto_submitted"])
+        self.assertEqual(exp_res["status"], "submitted")
+        self.assertEqual(exp_res["result"]["summary"]["total_time_spent_seconds"], 900)
+
+        # 4. Bulk import UI uses JSON only & embedded JSON sample template parses validly
+        st_adm_js, adm_js, _ = invoke_handler("GET", "/js/admin.js")
+        self.assertEqual(st_adm_js, 200)
+        self.assertNotIn('<option value="csv">', adm_js)
+        self.assertNotIn('<option value="txt">', adm_js)
+        m_tpl = re.search(r"const SAMPLE_TEMPLATES = \{\s*json:\s*`([\s\S]*?)`\s*\};", adm_js)
+        self.assertIsNotNone(m_tpl)
+        sample_json_str = m_tpl.group(1).replace("\\\\", "\\")
+        parsed_tpl = json.loads(sample_json_str)
+        self.assertIn("exam", parsed_tpl)
+        self.assertIn("sections", parsed_tpl)
 
 
 if __name__ == "__main__":
