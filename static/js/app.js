@@ -11,6 +11,12 @@ let AuthConfig = {
   gsi_loaded: false,
 };
 
+let NotifState = {
+  items: [],
+  unread: 0,
+  pollHandle: null,
+};
+
 document.addEventListener("DOMContentLoaded", async () => {
   initTheme();
   bindGlobalEvents();
@@ -33,7 +39,13 @@ async function bootstrapApplication() {
       if (window.AppState.token) setAuthToken(null);
       window.AppState.user = null;
     }
+    if (boot.notifications) {
+      applyNotificationsPayload(boot.notifications, false);
+    }
     updateNavForUser();
+    if (boot.user && typeof flushPendingSubmissionsQueue === "function") {
+      flushPendingSubmissionsQueue();
+    }
 
     if (boot.public_data) {
       applyHomepagePayload(boot.public_data);
@@ -93,6 +105,10 @@ function bindGlobalEvents() {
     const navbar = document.getElementById("main-navbar");
     if (navbar && !navbar.contains(e.target)) {
       toggleMobileNav(false);
+    }
+    const nWrap = document.getElementById("nav-notif-wrap");
+    if (nWrap && !nWrap.contains(e.target)) {
+      document.getElementById("nav-notif-popover")?.classList.add("hidden");
     }
   });
 
@@ -216,6 +232,8 @@ function updateNavForUser() {
   const heroPortalBtn = document.getElementById("hero-portal-btn");
 
   if (!user) {
+    stopNotificationsPolling();
+    document.getElementById("nav-notif-wrap")?.classList.add("hidden");
     stuBtn.classList.add("hidden");
     admBtn.classList.add("hidden");
     if (heroSignupBtn) heroSignupBtn.classList.remove("hidden");
@@ -254,9 +272,14 @@ function updateNavForUser() {
   if (user.role === "admin") {
     admBtn.classList.remove("hidden");
     stuBtn.classList.add("hidden");
+    document.getElementById("nav-notif-wrap")?.classList.add("hidden");
+    stopNotificationsPolling();
   } else {
     admBtn.classList.add("hidden");
     stuBtn.classList.remove("hidden");
+    document.getElementById("nav-notif-wrap")?.classList.remove("hidden");
+    renderNotificationsPopover();
+    startNotificationsPolling();
   }
 
   authArea.innerHTML = `
@@ -277,6 +300,7 @@ function updateNavForUser() {
 
 async function logoutUser() {
   stopRunnerTimer();
+  stopNotificationsPolling();
   try {
     await apiRequest("POST", "/api/auth/logout");
   } catch {
@@ -284,10 +308,118 @@ async function logoutUser() {
   }
   setAuthToken(null);
   window.AppState.user = null;
+  NotifState.items = [];
+  NotifState.unread = 0;
   updateNavForUser();
   navigateTo("home");
   await loadHomepageExams();
   showToast("Signed out cleanly.", "info");
+}
+
+function applyNotificationsPayload(data, notifyNew = true) {
+  const prevIds = new Set((NotifState.items || []).map((n) => n.id));
+  NotifState.items = data?.notifications || [];
+  NotifState.unread = Number(data?.unread_count || 0);
+  const badge = document.getElementById("nav-notif-badge");
+  if (badge) {
+    badge.textContent = NotifState.unread > 99 ? "99+" : String(NotifState.unread);
+    badge.classList.toggle("hidden", NotifState.unread <= 0);
+  }
+  if (notifyNew) {
+    const brandNew = NotifState.items.filter((n) => !n.is_read && !prevIds.has(n.id));
+    if (brandNew.length > 0) {
+      showToast(brandNew[0].title, "success");
+    }
+  }
+  renderNotificationsPopover();
+}
+
+function renderNotificationsPopover() {
+  const listEl = document.getElementById("nav-notif-list");
+  if (!listEl) return;
+  const items = NotifState.items || [];
+  if (!items.length) {
+    listEl.innerHTML = `<div class="muted" style="padding:14px; font-size:0.84rem;">No notifications yet.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map(
+      (n) => `
+      <button type="button" class="notif-item ${n.is_read ? "read" : "unread"}" onclick="openNotificationItem(${n.id}, ${n.attempt_id || "null"})">
+        <div style="display:flex; justify-content:space-between; gap:8px; align-items:center;">
+          <strong style="font-size:0.84rem;">${escapeHtml(n.title)}</strong>
+          ${!n.is_read ? `<span class="badge badge-cyan" style="font-size:0.64rem;">NEW</span>` : ""}
+        </div>
+        <div class="muted" style="font-size:0.78rem; margin-top:3px; text-align:left;">${escapeHtml(n.message)}</div>
+      </button>
+    `
+    )
+    .join("");
+}
+
+async function refreshNotifications(silent = true, notifyNew = true) {
+  if (!window.AppState.user || window.AppState.user.role === "admin") return;
+  try {
+    const data = await apiRequest("GET", "/api/notifications", null, { silent });
+    applyNotificationsPayload(data, notifyNew);
+  } catch {
+    // Ignore transient errors
+  }
+}
+
+function startNotificationsPolling() {
+  if (NotifState.pollHandle) return;
+  refreshNotifications(true, false);
+  NotifState.pollHandle = setInterval(() => {
+    if (!window.AppState.user || window.AppState.user.role === "admin") {
+      stopNotificationsPolling();
+      return;
+    }
+    if (document.hidden || window.AppState.activeView === "exam-runner") return;
+    refreshNotifications(true, true);
+  }, 25000);
+}
+
+function stopNotificationsPolling() {
+  if (NotifState.pollHandle) {
+    clearInterval(NotifState.pollHandle);
+    NotifState.pollHandle = null;
+  }
+}
+
+async function toggleNotificationsPopover(ev) {
+  if (ev) ev.stopPropagation();
+  const pop = document.getElementById("nav-notif-popover");
+  if (!pop) return;
+  const opening = pop.classList.contains("hidden");
+  pop.classList.toggle("hidden", !opening);
+  if (opening) {
+    await refreshNotifications(true, false);
+  }
+}
+
+async function openNotificationItem(notifId, attemptId) {
+  document.getElementById("nav-notif-popover")?.classList.add("hidden");
+  try {
+    const res = await apiRequest("POST", "/api/notifications/read", { notification_id: notifId }, { silent: true });
+    NotifState.items = (NotifState.items || []).map((n) => (n.id === notifId ? { ...n, is_read: true } : n));
+    applyNotificationsPayload({ notifications: NotifState.items, unread_count: res.unread_count }, false);
+  } catch {
+    // Ignore
+  }
+  if (attemptId) {
+    await viewAttemptResult(attemptId);
+  }
+}
+
+async function markAllNotificationsRead() {
+  try {
+    await apiRequest("POST", "/api/notifications/read", {}, { silent: true });
+    NotifState.items = (NotifState.items || []).map((n) => ({ ...n, is_read: true }));
+    applyNotificationsPayload({ notifications: NotifState.items, unread_count: 0 }, false);
+  } catch {
+    // Ignore
+  }
 }
 
 function navigateTo(viewName) {

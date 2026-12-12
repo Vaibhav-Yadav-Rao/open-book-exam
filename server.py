@@ -12,6 +12,7 @@ import secrets
 import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -36,8 +37,10 @@ from exam_engine import (
     admin_freeze_attempt,
     admin_resume_attempt,
     build_exam_question_analysis,
+    build_pending_result_payload,
     evaluate_practice_session,
     freeze_attempt,
+    get_all_exams_full_for_admin,
     get_attempt_analytics,
     get_attempt_concise_for_admin,
     get_attempt_live_status,
@@ -46,13 +49,18 @@ from exam_engine import (
     get_frozen_attempts_for_admin,
     get_live_candidates_for_admin,
     get_user_attempt_status,
+    get_user_notifications,
+    is_exam_results_released,
     is_user_eligible_for_live,
+    mark_notifications_read,
     recalculate_all_submitted_attempts,
     recalculate_exam_attempts,
+    release_exam_results,
     save_attempt_progress,
     start_or_resume_attempt,
     start_practice_session,
     submit_attempt,
+    sync_scheduled_result_releases,
 )
 from parsers import (
     FormatValidationError,
@@ -353,7 +361,7 @@ class handler(BaseHTTPRequestHandler):
         if is_gz:
             self.send_header("Content-Encoding", "gzip")
             self.send_header("Vary", "Accept-Encoding")
-        cache_ctl = "public, max-age=300" if (rel_path.startswith("css/") or rel_path.startswith("js/")) else "no-cache"
+        cache_ctl = "public, max-age=3600" if (rel_path.startswith("css/") or rel_path.startswith("js/")) else "no-cache"
         self.send_header("Cache-Control", cache_ctl)
         _apply_security_headers(self)
         self.end_headers()
@@ -400,12 +408,14 @@ class handler(BaseHTTPRequestHandler):
                 return _json_response(self, 200, {"google_enabled": bool(cid), "google_client_id": cid})
             if method == "GET" and path == "/api/bootstrap":
                 cid = config.get_google_client_id()
+                notif_payload = get_user_notifications(conn, user["id"]) if user else {"notifications": [], "unread_count": 0}
                 return _json_response(
                     self,
                     200,
                     {
                         "auth_config": {"google_enabled": bool(cid), "google_client_id": cid},
                         "user": user,
+                        "notifications": notif_payload,
                         "public_data": self._build_public_exams_payload(conn, query, user),
                     },
                 )
@@ -546,15 +556,31 @@ class handler(BaseHTTPRequestHandler):
             if method == "GET" and m_result:
                 if not user:
                     return _json_response(self, 401, {"error": "Authentication required"})
+                sync_scheduled_result_releases(conn)
                 att_id = int(m_result.group(1))
-                att_row = conn.execute("SELECT user_id, status FROM attempts WHERE id = ?", (att_id,)).fetchone()
+                att_row = conn.execute("SELECT * FROM attempts WHERE id = ?", (att_id,)).fetchone()
                 if not att_row:
                     return _json_response(self, 404, {"error": "Attempt not found"})
                 if att_row["user_id"] != user["id"] and user["role"] != "admin":
                     return _json_response(self, 403, {"error": "Access denied"})
                 if att_row["status"] != "submitted":
                     return _json_response(self, 400, {"error": "Attempt is still in progress"})
+                if user["role"] != "admin":
+                    exam_cur = get_exam_full(conn, att_row["exam_id"], include_answers=False)
+                    if exam_cur and not exam_cur.get("results_released", True):
+                        return _json_response(self, 200, build_pending_result_payload(conn, exam_cur, att_row))
                 return _json_response(self, 200, get_attempt_analytics(conn, att_id))
+
+            if method == "GET" and path == "/api/notifications":
+                if not user:
+                    return _json_response(self, 401, {"error": "Authentication required"})
+                return _json_response(self, 200, get_user_notifications(conn, user["id"]))
+
+            if method == "POST" and path == "/api/notifications/read":
+                if not user:
+                    return _json_response(self, 401, {"error": "Authentication required"})
+                unread = mark_notifications_read(conn, user["id"], body.get("notification_id"))
+                return _json_response(self, 200, {"ok": True, "unread_count": unread})
 
             if method == "GET" and path == "/api/student/attempts":
                 if not user:
@@ -775,8 +801,51 @@ class handler(BaseHTTPRequestHandler):
         token = create_session(conn, row["id"])
         _json_response(self, 200, {"token": token, "user": serialize_user(row)})
 
+    def _resolve_release_settings(self, body: dict, existing=None) -> tuple[str, str, int]:
+        ex_keys = set(existing.keys()) if existing else set()
+        ex_mode = (existing["result_release_mode"] or "instant") if (existing and "result_release_mode" in ex_keys) else "instant"
+        ex_at = (existing["result_release_at"] or "") if (existing and "result_release_at" in ex_keys) else ""
+        ex_rel = bool(existing["results_released"]) if (existing and "results_released" in ex_keys) else True
+
+        mode = str(body.get("result_release_mode", ex_mode) or "instant").strip().lower()
+        if mode not in ("instant", "manual", "scheduled"):
+            raise ValueError("Invalid result_release_mode. Use 'instant', 'manual', or 'scheduled'.")
+
+        if mode == "instant":
+            return "instant", "", 1
+
+        if mode == "manual":
+            if body.get("results_released") is not None:
+                rel = 1 if body["results_released"] else 0
+            elif existing and ex_mode == "manual":
+                rel = 1 if ex_rel else 0
+            else:
+                rel = 0
+            return "manual", "", rel
+
+        # scheduled mode
+        delay_raw = body.get("result_release_delay_minutes")
+        if delay_raw not in (None, ""):
+            delay_mins = max(1, int(delay_raw))
+            rel_dt = datetime.now(timezone.utc) + timedelta(minutes=delay_mins)
+            return "scheduled", rel_dt.isoformat(), 0
+
+        raw_at = str(body.get("result_release_at") if body.get("result_release_at") is not None else ex_at).strip()
+        if not raw_at:
+            raise ValueError("Scheduled result release requires a release date/time or delay in minutes.")
+        try:
+            iso_norm = raw_at[:-1] + "+00:00" if raw_at.endswith("Z") else raw_at
+            rel_dt = datetime.fromisoformat(iso_norm)
+            if rel_dt.tzinfo is None:
+                rel_dt = rel_dt.replace(tzinfo=timezone.utc)
+        except Exception as exc:
+            raise ValueError("Invalid result_release_at timestamp.") from exc
+        rel_flag = 1 if datetime.now(timezone.utc) >= rel_dt else 0
+        return "scheduled", rel_dt.astimezone(timezone.utc).isoformat(), rel_flag
+
     # --- PUBLIC / STUDENT HANDLERS ---
     def _build_public_exams_payload(self, conn, query: dict, user: dict | None) -> dict:
+        sync_scheduled_result_releases(conn)
         clauses = ["e.status IN ('live', 'over')"]
         params = []
 
@@ -818,6 +887,10 @@ class handler(BaseHTTPRequestHandler):
         attempt_cnt_map: dict[int, int] = {}
         bilingual_map: dict[int, bool] = {}
         user_best_map: dict[int, dict] = {}
+
+        user_override_map: dict[int, int] = {}
+        user_used_map: dict[int, int] = {}
+        user_inprog_set: set[int] = set()
 
         if exam_ids:
             placeholders = ",".join("?" for _ in exam_ids)
@@ -869,25 +942,38 @@ class handler(BaseHTTPRequestHandler):
             if user:
                 for ur in conn.execute(
                     f"""
-                    SELECT a.id, a.exam_id, a.total_score, a.max_score, a.percentage, a.submitted_at
+                    SELECT a.id, a.exam_id, a.status, a.total_score, a.max_score, a.percentage, a.submitted_at
                     FROM attempts a
-                    WHERE a.exam_id IN ({placeholders}) AND a.user_id = ? AND a.status = 'submitted'
+                    WHERE a.exam_id IN ({placeholders}) AND a.user_id = ?
                     ORDER BY a.total_score DESC, a.id DESC
                     """,
                     [*exam_ids, user["id"]],
                 ).fetchall():
-                    if ur["exam_id"] not in user_best_map:
-                        user_best_map[ur["exam_id"]] = {
-                            "id": ur["id"],
-                            "total_score": ur["total_score"],
-                            "max_score": ur["max_score"],
-                            "percentage": ur["percentage"],
-                            "submitted_at": ur["submitted_at"],
-                        }
+                    ueid = ur["exam_id"]
+                    if ur["status"] == "in_progress":
+                        user_inprog_set.add(ueid)
+                    elif ur["status"] == "submitted":
+                        user_used_map[ueid] = user_used_map.get(ueid, 0) + 1
+                        if ueid not in user_best_map:
+                            user_best_map[ueid] = {
+                                "id": ur["id"],
+                                "total_score": ur["total_score"],
+                                "max_score": ur["max_score"],
+                                "percentage": ur["percentage"],
+                                "submitted_at": ur["submitted_at"],
+                            }
+
+                if user["role"] != "admin":
+                    for ov in conn.execute(
+                        f"SELECT exam_id, max_attempts FROM exam_user_attempt_limits WHERE exam_id IN ({placeholders}) AND user_id = ?",
+                        [*exam_ids, user["id"]],
+                    ).fetchall():
+                        user_override_map[ov["exam_id"]] = int(ov["max_attempts"])
 
         exams_out = []
         for r in rows:
             eid = r["id"]
+            r_keys = set(r.keys())
             secs = sections_by_exam.get(eid, [])
             total_marks = round(sum(s["section_max_marks"] for s in secs), 2)
             total_questions = sum(s["question_count"] for s in secs)
@@ -896,8 +982,12 @@ class handler(BaseHTTPRequestHandler):
                 effective_total_time = sum(s["time_limit_seconds"] or 0 for s in secs)
             elif r["timing_mode"] == "unrestricted":
                 effective_total_time = 0
-            target_category = (r["target_category"] or "General") if "target_category" in r.keys() else "General"
+            target_category = (r["target_category"] or "General") if "target_category" in r_keys else "General"
             lifecycle = {"draft": "unpublished", "live": "live", "over": "attempted"}.get(r["status"], "unpublished")
+            rel_mode = (r["result_release_mode"] or "instant") if "result_release_mode" in r_keys else "instant"
+            rel_at = (r["result_release_at"] or "") if "result_release_at" in r_keys else ""
+            rel_ok = is_exam_results_released(r)
+            def_lim = int(r["max_attempts"]) if "max_attempts" in r_keys else 1
 
             full = {
                 "id": eid,
@@ -913,7 +1003,10 @@ class handler(BaseHTTPRequestHandler):
                 "target_category": target_category,
                 "randomize_questions": bool(r["randomize_questions"]),
                 "randomize_options": bool(r["randomize_options"]),
-                "max_attempts": int(r["max_attempts"]) if "max_attempts" in r.keys() else 1,
+                "max_attempts": def_lim,
+                "result_release_mode": rel_mode,
+                "result_release_at": rel_at,
+                "results_released": rel_ok,
                 "total_marks": total_marks,
                 "total_questions": total_questions,
                 "section_count": len(secs),
@@ -929,22 +1022,51 @@ class handler(BaseHTTPRequestHandler):
                 continue
 
             full["attempt_count"] = attempt_cnt_map.get(eid, 0)
-            full["user_best_attempt"] = user_best_map.get(eid)
+            best_entry = user_best_map.get(eid)
+            if best_entry and not rel_ok and (not user or user["role"] != "admin"):
+                best_entry = {
+                    "id": best_entry["id"],
+                    "results_released": False,
+                    "total_score": None,
+                    "max_score": None,
+                    "percentage": None,
+                    "submitted_at": best_entry["submitted_at"],
+                }
+            elif best_entry:
+                best_entry = {**best_entry, "results_released": True}
+            full["user_best_attempt"] = best_entry
             full["has_bilingual"] = bool(bilingual_map.get(eid, False))
             full["is_live_eligible"] = live_eligible
             full["effective_student_bucket"] = bucket
             if user and user["role"] != "admin":
-                full["attempt_status"] = get_user_attempt_status(conn, eid, user["id"])
+                has_ov = eid in user_override_map
+                eff_lim = user_override_map[eid] if has_ov else def_lim
+                used = user_used_map.get(eid, 0)
+                full["attempt_status"] = {
+                    "max_attempts": eff_lim,
+                    "exam_default_attempts": def_lim,
+                    "has_override": has_ov,
+                    "used_attempts": used,
+                    "remaining_attempts": None if eff_lim == 0 else max(0, eff_lim - used),
+                    "has_in_progress": eid in user_inprog_set,
+                    "can_start_new": (eff_lim == 0) or (used < eff_lim),
+                }
             exams_out.append(full)
 
         subjects = [r[0] for r in conn.execute("SELECT DISTINCT subject FROM exams WHERE status IN ('live','over') ORDER BY subject").fetchall()]
         categories = [r[0] for r in conn.execute("SELECT DISTINCT COALESCE(target_category, 'General') FROM exams WHERE status IN ('live','over') ORDER BY 1").fetchall()]
-        stats = {
-            "live_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'live'").fetchone()[0],
-            "attempted_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'over'").fetchone()[0],
-            "total_questions": conn.execute("SELECT COUNT(*) FROM questions q JOIN exams e ON e.id = q.exam_id WHERE e.status IN ('live','over')").fetchone()[0],
-            "total_attempts": conn.execute("SELECT COUNT(*) FROM attempts WHERE status = 'submitted'").fetchone()[0],
-            "total_candidates": conn.execute("SELECT COUNT(*) FROM users WHERE role IN ('student','gmail_user') AND is_activated = 1").fetchone()[0],
+        stat_row = conn.execute(
+            """
+            SELECT
+                (SELECT COUNT(*) FROM exams WHERE status = 'live') AS live_exams,
+                (SELECT COUNT(*) FROM exams WHERE status = 'over') AS attempted_exams,
+                (SELECT COUNT(*) FROM questions q JOIN exams e ON e.id = q.exam_id WHERE e.status IN ('live','over')) AS total_questions,
+                (SELECT COUNT(*) FROM attempts WHERE status = 'submitted') AS total_attempts,
+                (SELECT COUNT(*) FROM users WHERE role IN ('student','gmail_user') AND is_activated = 1) AS total_candidates
+            """
+        ).fetchone()
+        stats = dict(stat_row) if stat_row else {
+            "live_exams": 0, "attempted_exams": 0, "total_questions": 0, "total_attempts": 0, "total_candidates": 0
         }
         return {"exams": exams_out, "subjects": subjects, "categories": categories, "stats": stats}
 
@@ -952,6 +1074,7 @@ class handler(BaseHTTPRequestHandler):
         _json_response(self, 200, self._build_public_exams_payload(conn, query, user))
 
     def _get_exam_briefing(self, conn, exam_id: int, user: dict) -> None:
+        sync_scheduled_result_releases(conn)
         full = get_exam_full(conn, exam_id, include_answers=False)
         if not full or (full["status"] == "draft" and user["role"] != "admin"):
             return _json_response(self, 404, {"error": "Exam not found"})
@@ -959,14 +1082,22 @@ class handler(BaseHTTPRequestHandler):
         for s in full["sections"]:
             s.pop("questions", None)
 
-        my_attempts = [
-            dict(r)
-            for r in conn.execute(
-                "SELECT id, status, total_score, max_score, percentage, total_time_spent_seconds, started_at, submitted_at FROM attempts WHERE exam_id = ? AND user_id = ? ORDER BY id DESC",
-                (exam_id, user["id"]),
-            ).fetchall()
-        ]
-        leaderboard = get_exam_leaderboard(conn, exam_id)[:10]
+        rel_ok = full.get("results_released", True) or (user["role"] == "admin")
+        my_attempts = []
+        for r in conn.execute(
+            "SELECT id, status, total_score, max_score, percentage, total_time_spent_seconds, started_at, submitted_at FROM attempts WHERE exam_id = ? AND user_id = ? ORDER BY id DESC",
+            (exam_id, user["id"]),
+        ).fetchall():
+            d = dict(r)
+            if d["status"] == "submitted" and not rel_ok:
+                d["results_released"] = False
+                d["total_score"] = None
+                d["max_score"] = None
+                d["percentage"] = None
+            else:
+                d["results_released"] = True
+            my_attempts.append(d)
+        leaderboard = get_exam_leaderboard(conn, exam_id)[:10] if rel_ok else []
         full["my_attempts"] = my_attempts
         full["top_leaderboard"] = leaderboard
         full["is_live_eligible"] = is_user_eligible_for_live(full, user)
@@ -975,9 +1106,11 @@ class handler(BaseHTTPRequestHandler):
         _json_response(self, 200, {"exam": full})
 
     def _student_attempts(self, conn, user_id: int) -> None:
+        sync_scheduled_result_releases(conn)
         rows = conn.execute(
             """
             SELECT a.*, e.title AS exam_title, e.subject, e.scope, e.level, e.status AS exam_status,
+                   e.result_release_mode, e.result_release_at, e.results_released,
                    COALESCE(e.target_category, 'General') AS exam_target_category
             FROM attempts a
             JOIN exams e ON e.id = a.exam_id
@@ -986,37 +1119,53 @@ class handler(BaseHTTPRequestHandler):
             """,
             (user_id,),
         ).fetchall()
+        boards_cache: dict[int, list[dict]] = {}
         out = []
         for r in rows:
             d = dict(r)
             d["exam_lifecycle"] = {"draft": "unpublished", "live": "live", "over": "attempted"}.get(r["exam_status"], "unpublished")
+            rel_ok = is_exam_results_released(r)
+            d["results_released"] = rel_ok
             if r["status"] == "submitted":
-                board = get_exam_leaderboard(conn, r["exam_id"])
-                d["rank"] = next((x["rank"] for x in board if x["user_id"] == user_id), None)
-                d["total_candidates"] = len(board)
+                if rel_ok:
+                    eid = r["exam_id"]
+                    if eid not in boards_cache:
+                        boards_cache[eid] = get_exam_leaderboard(conn, eid)
+                    board = boards_cache[eid]
+                    d["rank"] = next((x["rank"] for x in board if x["user_id"] == user_id), None)
+                    d["total_candidates"] = len(board)
+                else:
+                    d["total_score"] = None
+                    d["max_score"] = None
+                    d["percentage"] = None
+                    d["rank"] = None
+                    d["total_candidates"] = None
             out.append(d)
         _json_response(self, 200, {"attempts": out})
 
     # --- ADMIN ROUTES ---
     def _handle_admin_routes(self, conn, method: str, path: str, query: dict, body: dict, user: dict) -> None:
         if method == "GET" and path == "/api/admin/overview":
-            stats = {
-                "total_exams": conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0],
-                "live_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'live'").fetchone()[0],
-                "draft_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'draft'").fetchone()[0],
-                "unpublished_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'draft'").fetchone()[0],
-                "over_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'over'").fetchone()[0],
-                "attempted_exams": conn.execute("SELECT COUNT(*) FROM exams WHERE status = 'over'").fetchone()[0],
-                "live_in_progress": conn.execute(
-                    "SELECT COUNT(*) FROM attempts a JOIN exams e ON e.id = a.exam_id WHERE a.status = 'in_progress' AND e.status = 'live'"
-                ).fetchone()[0],
-                "total_questions": conn.execute("SELECT COUNT(*) FROM questions").fetchone()[0],
-                "students_total": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'student'").fetchone()[0],
-                "students_activated": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'student' AND is_activated = 1").fetchone()[0],
-                "students_pending": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'student' AND is_activated = 0").fetchone()[0],
-                "gmail_users": conn.execute("SELECT COUNT(*) FROM users WHERE role = 'gmail_user'").fetchone()[0],
-                "total_attempts": conn.execute("SELECT COUNT(*) FROM attempts WHERE status = 'submitted'").fetchone()[0],
-            }
+            sync_scheduled_result_releases(conn)
+            stat_row = conn.execute(
+                """
+                SELECT
+                    (SELECT COUNT(*) FROM exams) AS total_exams,
+                    (SELECT COUNT(*) FROM exams WHERE status = 'live') AS live_exams,
+                    (SELECT COUNT(*) FROM exams WHERE status = 'draft') AS draft_exams,
+                    (SELECT COUNT(*) FROM exams WHERE status = 'over') AS over_exams,
+                    (SELECT COUNT(*) FROM attempts a JOIN exams e ON e.id = a.exam_id WHERE a.status = 'in_progress' AND e.status = 'live') AS live_in_progress,
+                    (SELECT COUNT(*) FROM questions) AS total_questions,
+                    (SELECT COUNT(*) FROM users WHERE role = 'student') AS students_total,
+                    (SELECT COUNT(*) FROM users WHERE role = 'student' AND is_activated = 1) AS students_activated,
+                    (SELECT COUNT(*) FROM users WHERE role = 'student' AND is_activated = 0) AS students_pending,
+                    (SELECT COUNT(*) FROM users WHERE role = 'gmail_user') AS gmail_users,
+                    (SELECT COUNT(*) FROM attempts WHERE status = 'submitted') AS total_attempts
+                """
+            ).fetchone()
+            stats = dict(stat_row)
+            stats["unpublished_exams"] = stats["draft_exams"]
+            stats["attempted_exams"] = stats["over_exams"]
             recent = [
                 dict(r)
                 for r in conn.execute(
@@ -1034,12 +1183,7 @@ class handler(BaseHTTPRequestHandler):
             return _json_response(self, 200, {"stats": stats, "recent_attempts": recent})
 
         if method == "GET" and path == "/api/admin/exams":
-            rows = conn.execute("SELECT id FROM exams ORDER BY id DESC").fetchall()
-            exams = []
-            for r in rows:
-                ex = get_exam_full(conn, r["id"], include_answers=True)
-                ex["attempt_count"] = conn.execute("SELECT COUNT(*) FROM attempts WHERE exam_id = ? AND status = 'submitted'", (r["id"],)).fetchone()[0]
-                exams.append(ex)
+            exams = get_all_exams_full_for_admin(conn)
             sub_rows = [dict(s) for s in conn.execute("SELECT * FROM subjects ORDER BY name ASC").fetchall()]
             return _json_response(self, 200, {"exams": exams, "subjects": sub_rows})
 
@@ -1061,6 +1205,19 @@ class handler(BaseHTTPRequestHandler):
         m_adm_clone = re.fullmatch(r"/api/admin/exams/(\d+)/clone", path)
         if m_adm_clone and method == "POST":
             return self._admin_clone_exam(conn, int(m_adm_clone.group(1)), user["id"])
+
+        m_adm_rel = re.fullmatch(r"/api/admin/exams/(\d+)/release-results", path)
+        if m_adm_rel and method == "POST":
+            eid = int(m_adm_rel.group(1))
+            ex = conn.execute("SELECT id FROM exams WHERE id = ?", (eid,)).fetchone()
+            if not ex:
+                return _json_response(self, 404, {"error": "Exam not found"})
+            notified_cnt = release_exam_results(conn, eid)
+            return _json_response(
+                self,
+                200,
+                {"ok": True, "notified_count": notified_cnt, "exam": get_exam_full(conn, eid, include_answers=True)},
+            )
 
         m_adm_exam = re.fullmatch(r"/api/admin/exams/(\d+)", path)
         if m_adm_exam:
@@ -1154,18 +1311,21 @@ class handler(BaseHTTPRequestHandler):
                 return self._admin_update_attempt_limits(conn, eid, body)
 
         if method == "GET" and path == "/api/admin/badges":
-            frozen_cnt = conn.execute(
-                "SELECT COUNT(*) FROM attempts WHERE status = 'in_progress' AND is_frozen = 1"
-            ).fetchone()[0]
-            live_cnt = conn.execute(
+            badge_row = conn.execute(
                 """
-                SELECT COUNT(*)
-                FROM attempts a
-                JOIN exams e ON e.id = a.exam_id
-                WHERE a.status = 'in_progress' AND e.status = 'live'
+                SELECT
+                    (SELECT COUNT(*) FROM attempts WHERE status = 'in_progress' AND is_frozen = 1) AS frozen_count,
+                    (SELECT COUNT(*) FROM attempts a JOIN exams e ON e.id = a.exam_id WHERE a.status = 'in_progress' AND e.status = 'live') AS live_candidates_count
                 """
-            ).fetchone()[0]
-            return _json_response(self, 200, {"frozen_count": frozen_cnt, "live_candidates_count": live_cnt})
+            ).fetchone()
+            return _json_response(
+                self,
+                200,
+                {
+                    "frozen_count": int(badge_row["frozen_count"] or 0),
+                    "live_candidates_count": int(badge_row["live_candidates_count"] or 0),
+                },
+            )
 
         if method == "GET" and path == "/api/admin/proctoring":
             return _json_response(self, 200, get_frozen_attempts_for_admin(conn))
@@ -1254,6 +1414,8 @@ class handler(BaseHTTPRequestHandler):
                 "total_time_seconds": ex.get("total_time_seconds", 0),
                 "status": ex.get("status", "draft"),
                 "max_attempts": ex.get("max_attempts", 1),
+                "result_release_mode": ex.get("result_release_mode", "instant"),
+                "result_release_at": ex.get("result_release_at", ""),
                 "randomize_questions": bool(ex.get("randomize_questions", True)),
                 "randomize_options": bool(ex.get("randomize_options", True)),
             },
@@ -1274,10 +1436,13 @@ class handler(BaseHTTPRequestHandler):
 
         now = utc_now_iso()
         copy_title = f"{src['title']} (Copy)"
+        rel_mode = src.get("result_release_mode", "instant")
+        rel_at = src.get("result_release_at", "")
+        rel_flag = 1 if rel_mode == "instant" else 0
         conn.execute(
             """
-            INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, max_attempts, created_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, max_attempts, result_release_mode, result_release_at, results_released, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 copy_title,
@@ -1291,6 +1456,9 @@ class handler(BaseHTTPRequestHandler):
                 1 if src.get("randomize_questions", True) else 0,
                 1 if src.get("randomize_options", True) else 0,
                 int(src.get("max_attempts", 1)),
+                rel_mode,
+                rel_at,
+                rel_flag,
                 admin_id,
                 now,
                 now,
@@ -1365,14 +1533,15 @@ class handler(BaseHTTPRequestHandler):
         rand_q = 1 if body.get("randomize_questions", True) else 0
         rand_o = 1 if body.get("randomize_options", True) else 0
         max_attempts = max(0, int(body.get("max_attempts", 1)))
+        rel_mode, rel_at, rel_flag = self._resolve_release_settings(body)
         now = utc_now_iso()
 
         conn.execute(
             """
-            INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, max_attempts, created_by, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO exams (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, randomize_questions, randomize_options, max_attempts, result_release_mode, result_release_at, results_released, created_by, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (title, str(body.get("description") or "").strip(), subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, admin_id, now, now),
+            (title, str(body.get("description") or "").strip(), subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, rel_mode, rel_at, rel_flag, admin_id, now, now),
         )
         eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
 
@@ -1418,16 +1587,20 @@ class handler(BaseHTTPRequestHandler):
         rand_q = 1 if body.get("randomize_questions", bool(existing["randomize_questions"])) else 0
         rand_o = 1 if body.get("randomize_options", bool(existing["randomize_options"])) else 0
         max_attempts = max(0, int(body.get("max_attempts", existing["max_attempts"] if "max_attempts" in existing.keys() else 1)))
+        rel_mode, rel_at, rel_flag = self._resolve_release_settings(body, existing=existing)
+        was_released = is_exam_results_released(existing)
 
         conn.execute(
             """
             UPDATE exams
-            SET title=?, description=?, subject=?, scope=?, level=?, timing_mode=?, total_time_seconds=?, status=?, target_category=?, randomize_questions=?, randomize_options=?, max_attempts=?, updated_at=?
+            SET title=?, description=?, subject=?, scope=?, level=?, timing_mode=?, total_time_seconds=?, status=?, target_category=?, randomize_questions=?, randomize_options=?, max_attempts=?, result_release_mode=?, result_release_at=?, results_released=?, updated_at=?
             WHERE id=?
             """,
-            (title, desc, subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, utc_now_iso(), eid),
+            (title, desc, subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, rel_mode, rel_at, rel_flag, utc_now_iso(), eid),
         )
         conn.commit()
+        if rel_flag and not was_released:
+            release_exam_results(conn, eid)
         _json_response(self, 200, {"exam": get_exam_full(conn, eid, include_answers=True)})
 
     def _admin_add_section(self, conn, eid: int, body: dict) -> None:

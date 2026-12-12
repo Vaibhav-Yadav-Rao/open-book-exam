@@ -61,16 +61,22 @@ def init_db(db_path: str | None = None) -> None:
                 has_revoked = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='revoked_tokens'"
                 ).fetchone()
-                if has_revoked:
+                has_notif = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'"
+                ).fetchone()
+                if has_revoked and has_notif:
                     q_cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
                     sec_cols = {r[1] for r in conn.execute("PRAGMA table_info(sections)").fetchall()}
                     att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
+                    ex_cols = {r[1] for r in conn.execute("PRAGMA table_info(exams)").fetchall()}
                     if (
                         "image_url" in q_cols
                         and "questions_to_serve" in sec_cols
                         and "paused_seconds" in att_cols
                         and "section_started_at" in att_cols
                         and "current_question_index" in att_cols
+                        and "result_release_mode" in ex_cols
+                        and "results_released" in ex_cols
                     ):
                         ex_cnt = conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0]
                         adm_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
@@ -124,6 +130,9 @@ def init_db(db_path: str | None = None) -> None:
                 randomize_questions INTEGER NOT NULL DEFAULT 1,
                 randomize_options INTEGER NOT NULL DEFAULT 1,
                 max_attempts INTEGER NOT NULL DEFAULT 1,
+                result_release_mode TEXT NOT NULL DEFAULT 'instant' CHECK(result_release_mode IN ('instant', 'manual', 'scheduled')),
+                result_release_at TEXT NOT NULL DEFAULT '',
+                results_released INTEGER NOT NULL DEFAULT 1,
                 created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -221,6 +230,17 @@ def init_db(db_path: str | None = None) -> None:
                 UNIQUE(attempt_id, question_id)
             );
 
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                exam_id INTEGER REFERENCES exams(id) ON DELETE CASCADE,
+                attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                message TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_exams_status ON exams(status);
             CREATE INDEX IF NOT EXISTS idx_sections_exam_id ON sections(exam_id);
             CREATE INDEX IF NOT EXISTS idx_questions_exam_id ON questions(exam_id);
@@ -228,6 +248,7 @@ def init_db(db_path: str | None = None) -> None:
             CREATE INDEX IF NOT EXISTS idx_attempts_exam_user_status ON attempts(exam_id, user_id, status);
             CREATE INDEX IF NOT EXISTS idx_attempt_answers_attempt_id ON attempt_answers(attempt_id);
             CREATE INDEX IF NOT EXISTS idx_users_role ON users(role);
+            CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, is_read, id);
             """
         )
         conn.commit()
@@ -251,6 +272,28 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE exams ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 1")
     if "target_category" not in exam_cols:
         conn.execute("ALTER TABLE exams ADD COLUMN target_category TEXT NOT NULL DEFAULT 'General'")
+    if "result_release_mode" not in exam_cols:
+        conn.execute("ALTER TABLE exams ADD COLUMN result_release_mode TEXT NOT NULL DEFAULT 'instant'")
+    if "result_release_at" not in exam_cols:
+        conn.execute("ALTER TABLE exams ADD COLUMN result_release_at TEXT NOT NULL DEFAULT ''")
+    if "results_released" not in exam_cols:
+        conn.execute("ALTER TABLE exams ADD COLUMN results_released INTEGER NOT NULL DEFAULT 1")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS notifications (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            exam_id INTEGER REFERENCES exams(id) ON DELETE CASCADE,
+            attempt_id INTEGER REFERENCES attempts(id) ON DELETE CASCADE,
+            title TEXT NOT NULL,
+            message TEXT NOT NULL,
+            is_read INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id, is_read, id)")
 
     att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
     if "proctor_warnings" not in att_cols:

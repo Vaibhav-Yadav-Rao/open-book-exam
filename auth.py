@@ -175,23 +175,34 @@ def get_user_by_token(conn, token: str | None) -> dict | None:
     payload = _decode_signed_token(token)
     if payload is not None:
         jti = str(payload.get("jti") or "")
-        if jti:
-            rev = conn.execute("SELECT 1 FROM revoked_tokens WHERE jti = ?", (jti,)).fetchone()
-            if rev:
-                return None
         uid = int(payload.get("uid") or 0)
         role = str(payload.get("role") or "")
         ident = str(payload.get("ident") or "").strip().lower()
-        row = conn.execute("SELECT * FROM users WHERE id = ?", (uid,)).fetchone()
+        row = conn.execute(
+            """
+            SELECT u.*, EXISTS(SELECT 1 FROM revoked_tokens r WHERE r.jti = ?) AS is_revoked
+            FROM users u
+            WHERE u.id = ?
+            """,
+            (jti, uid),
+        ).fetchone()
+        if row and row["is_revoked"]:
+            return None
         if row:
             actual_ident = (row["student_id"] or "") if row["role"] == "student" else (row["email"] or "")
             if row["role"] != role or (ident and str(actual_ident).strip().lower() != ident):
                 row = None
         if not row and role == "admin" and ident:
             row = conn.execute(
-                "SELECT * FROM users WHERE role = 'admin' AND LOWER(email) = ?",
-                (ident,),
+                """
+                SELECT u.*, EXISTS(SELECT 1 FROM revoked_tokens r WHERE r.jti = ?) AS is_revoked
+                FROM users u
+                WHERE u.role = 'admin' AND LOWER(u.email) = ?
+                """,
+                (jti, ident),
             ).fetchone()
+            if row and row["is_revoked"]:
+                return None
         if not row or row["is_blocked"]:
             return None
         return serialize_user(row)

@@ -8,21 +8,140 @@ from statistics import median
 from auth import utc_now_iso
 
 
-def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | None:
-    exam_row = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+def is_exam_results_released(exam_row_or_dict, now_dt: datetime | None = None) -> bool:
+    """Return True if an exam's scores, rankings, and answer keys are visible to students."""
+    if hasattr(exam_row_or_dict, "keys"):
+        keys = set(exam_row_or_dict.keys())
+        mode = str((exam_row_or_dict["result_release_mode"] if "result_release_mode" in keys else "instant") or "instant").strip().lower()
+        released_flag = bool(exam_row_or_dict["results_released"]) if "results_released" in keys else True
+        release_at = (exam_row_or_dict["result_release_at"] if "result_release_at" in keys else "") or ""
+    else:
+        return True
+    if mode == "instant":
+        return True
+    if released_flag:
+        return True
+    if mode == "scheduled" and release_at:
+        rel_dt = _parse_iso_dt(release_at)
+        if rel_dt and (now_dt or datetime.now(timezone.utc)) >= rel_dt:
+            return True
+    return False
+
+
+def release_exam_results(conn, exam_id: int) -> int:
+    """Mark an exam's results as released and generate unread notifications for submitted candidates."""
+    exam_row = conn.execute("SELECT id, title FROM exams WHERE id = ?", (exam_id,)).fetchone()
     if not exam_row:
-        return None
-
-    sections_rows = conn.execute(
-        "SELECT * FROM sections WHERE exam_id = ? ORDER BY order_index ASC, id ASC",
+        return 0
+    now = utc_now_iso()
+    conn.execute(
+        "UPDATE exams SET results_released = 1, updated_at = ? WHERE id = ?",
+        (now, exam_id),
+    )
+    sub_rows = conn.execute(
+        """
+        SELECT user_id, MAX(id) AS attempt_id
+        FROM attempts
+        WHERE exam_id = ? AND status = 'submitted'
+        GROUP BY user_id
+        """,
         (exam_id,),
     ).fetchall()
+    notified_users = {
+        r["user_id"]
+        for r in conn.execute("SELECT DISTINCT user_id FROM notifications WHERE exam_id = ?", (exam_id,)).fetchall()
+    }
+    title = f"Results Declared: {exam_row['title']}"
+    msg = f"Your scorecard, rank, and official solutions for '{exam_row['title']}' are now available."
+    batch = [
+        (r["user_id"], exam_id, r["attempt_id"], title, msg, now)
+        for r in sub_rows
+        if r["user_id"] not in notified_users
+    ]
+    if batch:
+        conn.executemany(
+            """
+            INSERT INTO notifications (user_id, exam_id, attempt_id, title, message, is_read, created_at)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            batch,
+        )
+    conn.commit()
+    return len(batch)
 
-    questions_rows = conn.execute(
-        "SELECT * FROM questions WHERE exam_id = ? ORDER BY id ASC",
-        (exam_id,),
+
+def sync_scheduled_result_releases(conn) -> int:
+    """Auto-release any scheduled exams whose release timestamp has passed."""
+    try:
+        pending_rows = conn.execute(
+            "SELECT id, result_release_mode, result_release_at, results_released FROM exams WHERE result_release_mode = 'scheduled' AND results_released = 0 AND result_release_at != ''"
+        ).fetchall()
+    except Exception:
+        return 0
+    if not pending_rows:
+        return 0
+    now_dt = datetime.now(timezone.utc)
+    released_cnt = 0
+    for r in pending_rows:
+        if is_exam_results_released(r, now_dt=now_dt):
+            release_exam_results(conn, r["id"])
+            released_cnt += 1
+    return released_cnt
+
+
+def get_user_notifications(conn, user_id: int, limit: int = 20) -> dict:
+    sync_scheduled_result_releases(conn)
+    rows = conn.execute(
+        """
+        SELECT id, exam_id, attempt_id, title, message, is_read, created_at
+        FROM notifications
+        WHERE user_id = ?
+        ORDER BY id DESC
+        LIMIT ?
+        """,
+        (user_id, limit),
     ).fetchall()
+    items = [
+        {
+            "id": r["id"],
+            "exam_id": r["exam_id"],
+            "attempt_id": r["attempt_id"],
+            "title": r["title"],
+            "message": r["message"],
+            "is_read": bool(r["is_read"]),
+            "created_at": r["created_at"],
+        }
+        for r in rows
+    ]
+    unread_cnt = conn.execute(
+        "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
+        (user_id,),
+    ).fetchone()[0]
+    return {"notifications": items, "unread_count": int(unread_cnt or 0)}
 
+
+def mark_notifications_read(conn, user_id: int, notification_id: int | None = None) -> int:
+    if notification_id is not None:
+        conn.execute(
+            "UPDATE notifications SET is_read = 1 WHERE id = ? AND user_id = ?",
+            (int(notification_id), user_id),
+        )
+    else:
+        conn.execute("UPDATE notifications SET is_read = 1 WHERE user_id = ? AND is_read = 0", (user_id,))
+    conn.commit()
+    return int(
+        conn.execute("SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0", (user_id,)).fetchone()[0]
+        or 0
+    )
+
+
+def _assemble_exam_dict(
+    exam_row,
+    sections_rows: list,
+    questions_rows: list,
+    include_answers: bool = False,
+    attempt_count: int | None = None,
+) -> dict:
     q_by_sec: dict[int, list[dict]] = {}
     q_cols_available = set(questions_rows[0].keys()) if questions_rows else set()
     for q in questions_rows:
@@ -115,10 +234,14 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
     elif exam_row["timing_mode"] == "unrestricted":
         effective_total_time = 0
 
+    ex_keys = set(exam_row.keys())
     lifecycle = {"draft": "unpublished", "live": "live", "over": "attempted"}.get(exam_row["status"], "unpublished")
-    target_category = (exam_row["target_category"] or "General") if "target_category" in exam_row.keys() else "General"
+    target_category = (exam_row["target_category"] or "General") if "target_category" in ex_keys else "General"
+    rel_mode = (exam_row["result_release_mode"] or "instant") if "result_release_mode" in ex_keys else "instant"
+    rel_at = (exam_row["result_release_at"] or "") if "result_release_at" in ex_keys else ""
+    rel_ok = is_exam_results_released(exam_row)
 
-    return {
+    out = {
         "id": exam_row["id"],
         "title": exam_row["title"],
         "description": exam_row["description"] or "",
@@ -132,7 +255,10 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
         "target_category": target_category,
         "randomize_questions": bool(exam_row["randomize_questions"]),
         "randomize_options": bool(exam_row["randomize_options"]),
-        "max_attempts": int(exam_row["max_attempts"]) if "max_attempts" in exam_row.keys() else 1,
+        "max_attempts": int(exam_row["max_attempts"]) if "max_attempts" in ex_keys else 1,
+        "result_release_mode": rel_mode,
+        "result_release_at": rel_at,
+        "results_released": rel_ok,
         "total_marks": round(total_marks, 2),
         "total_questions": total_questions,
         "section_count": len(sections),
@@ -140,6 +266,56 @@ def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | N
         "created_at": exam_row["created_at"],
         "updated_at": exam_row["updated_at"],
     }
+    if attempt_count is not None:
+        out["attempt_count"] = attempt_count
+    return out
+
+
+def get_exam_full(conn, exam_id: int, include_answers: bool = False) -> dict | None:
+    exam_row = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+    if not exam_row:
+        return None
+    sections_rows = conn.execute(
+        "SELECT * FROM sections WHERE exam_id = ? ORDER BY order_index ASC, id ASC",
+        (exam_id,),
+    ).fetchall()
+    questions_rows = conn.execute(
+        "SELECT * FROM questions WHERE exam_id = ? ORDER BY id ASC",
+        (exam_id,),
+    ).fetchall()
+    return _assemble_exam_dict(exam_row, sections_rows, questions_rows, include_answers=include_answers)
+
+
+def get_all_exams_full_for_admin(conn) -> list[dict]:
+    """Load all exams with sections, questions, and submitted attempt counts in 4 total queries."""
+    sync_scheduled_result_releases(conn)
+    exam_rows = conn.execute("SELECT * FROM exams ORDER BY id DESC").fetchall()
+    if not exam_rows:
+        return []
+    sec_rows = conn.execute("SELECT * FROM sections ORDER BY exam_id ASC, order_index ASC, id ASC").fetchall()
+    q_rows = conn.execute("SELECT * FROM questions ORDER BY exam_id ASC, id ASC").fetchall()
+    cnt_rows = conn.execute(
+        "SELECT exam_id, COUNT(*) AS cnt FROM attempts WHERE status = 'submitted' GROUP BY exam_id"
+    ).fetchall()
+
+    secs_by_exam: dict[int, list] = {}
+    for s in sec_rows:
+        secs_by_exam.setdefault(s["exam_id"], []).append(s)
+    qs_by_exam: dict[int, list] = {}
+    for q in q_rows:
+        qs_by_exam.setdefault(q["exam_id"], []).append(q)
+    cnt_by_exam = {r["exam_id"]: int(r["cnt"] or 0) for r in cnt_rows}
+
+    return [
+        _assemble_exam_dict(
+            er,
+            secs_by_exam.get(er["id"], []),
+            qs_by_exam.get(er["id"], []),
+            include_answers=True,
+            attempt_count=cnt_by_exam.get(er["id"], 0),
+        )
+        for er in exam_rows
+    ]
 
 
 def is_user_eligible_for_live(exam: dict, user: dict | None) -> bool:
@@ -760,6 +936,7 @@ def admin_finish_attempt(conn, attempt_id: int) -> dict:
         attempt["user_id"],
         auto_submitted_reason=f"Finished by Administrator during proctoring review ({reason})",
         allow_if_frozen=True,
+        return_analytics_if_pending=True,
     )
 
 
@@ -1191,6 +1368,37 @@ def recalculate_all_submitted_attempts(conn) -> None:
         recalculate_exam_attempts(conn, eid)
 
 
+def build_pending_result_payload(conn, exam: dict, attempt_row) -> dict:
+    """Return safe submission confirmation without exposing marks, rank, or answer key before release."""
+    user_row = conn.execute(
+        "SELECT id, username, role, student_id, class_name, section_name, campus_type FROM users WHERE id = ?",
+        (attempt_row["user_id"],),
+    ).fetchone()
+    attempted_cnt = int((attempt_row["correct_count"] or 0) + (attempt_row["incorrect_count"] or 0))
+    unattempted_cnt = int(attempt_row["unattempted_count"] or 0)
+    return {
+        "attempt_id": attempt_row["id"],
+        "exam_id": exam["id"],
+        "exam_title": exam["title"],
+        "exam_subject": exam["subject"],
+        "exam_scope": exam["scope"],
+        "exam_level": exam["level"],
+        "exam_target_category": exam.get("target_category", "General"),
+        "results_released": False,
+        "result_release_mode": exam.get("result_release_mode", "manual"),
+        "result_release_at": exam.get("result_release_at", ""),
+        "server_now": utc_now_iso(),
+        "status": "submitted",
+        "submitted_at": attempt_row["submitted_at"],
+        "total_time_spent_seconds": int(attempt_row["total_time_spent_seconds"] or 0),
+        "attempted_count": attempted_cnt,
+        "unattempted_count": unattempted_cnt,
+        "total_questions": attempted_cnt + unattempted_cnt,
+        "auto_submitted_reason": (attempt_row["auto_submitted_reason"] or "") if "auto_submitted_reason" in attempt_row.keys() else "",
+        "user": dict(user_row) if user_row else {"id": attempt_row["user_id"], "username": "Candidate", "campus_type": "Outside"},
+    }
+
+
 def submit_attempt(
     conn,
     attempt_id: int,
@@ -1203,11 +1411,16 @@ def submit_attempt(
     proctor_warnings: int | None = None,
     auto_submitted_reason: str | None = None,
     allow_if_frozen: bool = False,
+    return_analytics_if_pending: bool = False,
 ) -> dict:
+    sync_scheduled_result_releases(conn)
     attempt = conn.execute("SELECT * FROM attempts WHERE id = ? AND user_id = ?", (attempt_id, user_id)).fetchone()
     if not attempt:
         raise ValueError("Attempt not found")
     if attempt["status"] == "submitted":
+        exam_cur = get_exam_full(conn, attempt["exam_id"], include_answers=False)
+        if not return_analytics_if_pending and exam_cur and not exam_cur.get("results_released", True):
+            return build_pending_result_payload(conn, exam_cur, attempt)
         return get_attempt_analytics(conn, attempt_id)
 
     exam = get_exam_full(conn, attempt["exam_id"], include_answers=True)
@@ -1260,6 +1473,9 @@ def submit_attempt(
             (str(auto_submitted_reason).strip(), attempt_id),
         )
     conn.commit()
+    if not return_analytics_if_pending and not exam.get("results_released", True):
+        fresh = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
+        return build_pending_result_payload(conn, exam, fresh)
     return get_attempt_analytics(conn, attempt_id)
 
 
@@ -1523,6 +1739,9 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
         "exam_status": exam["status"],
         "exam_lifecycle": exam["lifecycle"],
         "exam_target_category": exam["target_category"],
+        "results_released": True,
+        "result_release_mode": exam.get("result_release_mode", "instant"),
+        "result_release_at": exam.get("result_release_at", ""),
         "timing_mode": exam["timing_mode"],
         "allowed_time_seconds": exam["total_time_seconds"],
         "user": {

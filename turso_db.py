@@ -4,11 +4,40 @@ import base64
 import http.client
 import json
 import sqlite3
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 
 _ORIG_URLOPEN = urllib.request.urlopen
+_CONN_POOL_LOCK = threading.Lock()
+_CONN_POOL: dict[str, list[http.client.HTTPConnection]] = {}
+
+
+def _borrow_http_conn(host_key: str, scheme: str, netloc: str, timeout: float) -> http.client.HTTPConnection:
+    with _CONN_POOL_LOCK:
+        bucket = _CONN_POOL.get(host_key)
+        if bucket:
+            conn = bucket.pop()
+            conn.timeout = timeout
+            return conn
+    if scheme == "http":
+        return http.client.HTTPConnection(netloc, timeout=timeout)
+    return http.client.HTTPSConnection(netloc, timeout=timeout)
+
+
+def _return_http_conn(host_key: str, conn: http.client.HTTPConnection | None) -> None:
+    if conn is None:
+        return
+    with _CONN_POOL_LOCK:
+        bucket = _CONN_POOL.setdefault(host_key, [])
+        if len(bucket) < 8:
+            bucket.append(conn)
+            return
+    try:
+        conn.close()
+    except Exception:
+        pass
 
 
 def normalize_turso_http_url(raw_url: str) -> str:
@@ -115,6 +144,7 @@ class TursoConnection:
         self._closed = False
         self._http_conn: http.client.HTTPConnection | None = None
         self._http_host: str = ""
+        self._pending_pragmas: list[str] = []
 
     def _reset_http_conn(self) -> None:
         if self._http_conn is not None:
@@ -135,10 +165,7 @@ class TursoConnection:
             try:
                 if self._http_conn is None or self._http_host != host_key:
                     self._reset_http_conn()
-                    if parsed.scheme == "http":
-                        self._http_conn = http.client.HTTPConnection(parsed.netloc, timeout=self.timeout)
-                    else:
-                        self._http_conn = http.client.HTTPSConnection(parsed.netloc, timeout=self.timeout)
+                    self._http_conn = _borrow_http_conn(host_key, parsed.scheme, parsed.netloc, self.timeout)
                     self._http_host = host_key
                 self._http_conn.request("POST", path, body=raw_body, headers=headers)
                 resp = self._http_conn.getresponse()
@@ -151,6 +178,13 @@ class TursoConnection:
         raise sqlite3.OperationalError("Turso HTTP request failed")
 
     def _send_pipeline(self, requests_list: list[dict]) -> dict:
+        pragma_count = 0
+        if self._pending_pragmas and requests_list and requests_list[0].get("type") != "close":
+            pragma_reqs = [{"type": "execute", "stmt": {"sql": p, "args": []}} for p in self._pending_pragmas]
+            pragma_count = len(pragma_reqs)
+            requests_list = pragma_reqs + requests_list
+            self._pending_pragmas = []
+
         payload = {"requests": requests_list}
         if self.baton:
             payload["baton"] = self.baton
@@ -206,6 +240,8 @@ class TursoConnection:
         if data.get("base_url"):
             self.base_url = str(data["base_url"]).rstrip("/")
             self.pipeline_url = f"{self.base_url}/v2/pipeline"
+        if pragma_count > 0 and isinstance(data.get("results"), list):
+            data["results"] = data["results"][pragma_count:]
         return data
 
     def _parse_stmt_result(self, entry: dict) -> TursoCursor:
@@ -238,6 +274,9 @@ class TursoConnection:
         # Fast-path local-only SQLite file PRAGMAs that aren't needed over remote HTTPS
         upper_sql = clean_sql.upper()
         if upper_sql.startswith("PRAGMA JOURNAL_MODE") or upper_sql.startswith("PRAGMA SYNCHRONOUS") or upper_sql.startswith("PRAGMA BUSY_TIMEOUT"):
+            return TursoCursor([], [])
+        if upper_sql.rstrip(";") == "PRAGMA FOREIGN_KEYS = ON":
+            self._pending_pragmas.append("PRAGMA foreign_keys = ON;")
             return TursoCursor([], [])
         if upper_sql.rstrip(";") == "SELECT LAST_INSERT_ROWID()" and self._last_insert_rowid > 0:
             return TursoCursor(["last_insert_rowid()"], [TursoRow(["last_insert_rowid()"], [self._last_insert_rowid])])
@@ -287,10 +326,16 @@ class TursoConnection:
         if self._closed:
             return
         self._closed = True
+        self._pending_pragmas = []
         if self.baton:
             try:
                 self._send_pipeline([{"type": "close"}])
             except Exception:
                 pass
             self.baton = None
-        self._reset_http_conn()
+        if self._http_conn is not None and self._http_host:
+            _return_http_conn(self._http_host, self._http_conn)
+            self._http_conn = None
+            self._http_host = ""
+        else:
+            self._reset_http_conn()

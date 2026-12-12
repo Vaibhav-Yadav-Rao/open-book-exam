@@ -1311,7 +1311,11 @@ ANSWER: A
 
             def fake_batch_urlopen(req, timeout=12.0):
                 payload = json.loads(req.data.decode("utf-8"))
-                exec_reqs = [r for r in payload["requests"] if r.get("type") == "execute"]
+                exec_reqs = [
+                    r for r in payload["requests"]
+                    if r.get("type") == "execute"
+                    and not (r.get("stmt") or {}).get("sql", "").upper().startswith("PRAGMA")
+                ]
                 if exec_reqs:
                     batched_sizes.append(len(exec_reqs))
                 return _FakeBatchResp(len(payload["requests"]))
@@ -1448,6 +1452,275 @@ ANSWER: A
         parsed_tpl = json.loads(sample_json_str)
         self.assertIn("exam", parsed_tpl)
         self.assertIn("sections", parsed_tpl)
+
+    def test_16_delayed_release_notifications_offline_hooks_and_perf(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        st_adm, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm["token"]
+
+        st_gm, gm = self.api(
+            "POST",
+            "/api/auth/gmail-signup",
+            {"username": "ReleaseStu", "gmail": "release_stu@gmail.com", "password": "Password123!"},
+        )
+        self.assertEqual(st_gm, 201)
+        stu_tok = gm["token"]
+
+        # 1. Create a Live exam with 'manual' result release (After Admin Approval)
+        st_ex, ex_res = self.api(
+            "POST",
+            "/api/admin/exams",
+            {
+                "title": "Controlled Manual Release Live Test",
+                "description": "Early finishers wait for approval",
+                "subject": "Physics",
+                "total_time_seconds": 600,
+                "status": "live",
+                "result_release_mode": "manual",
+                "sections": [
+                    {
+                        "title": "Mechanics",
+                        "question_type": "single_choice",
+                        "marks_per_question": 4,
+                        "negative_marks": 1,
+                    }
+                ],
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_ex, 201)
+        manual_exam_id = ex_res["exam"]["id"]
+        manual_sec_id = ex_res["exam"]["sections"][0]["id"]
+        self.assertEqual(ex_res["exam"]["result_release_mode"], "manual")
+        self.assertEqual(ex_res["exam"]["results_released"], 0)
+
+        st_q1, _ = self.api(
+            "POST",
+            f"/api/admin/sections/{manual_sec_id}/questions",
+            {
+                "prompt": "SI unit of force?",
+                "options": [
+                    {"key": "A", "text": "Joule"},
+                    {"key": "B", "text": "Newton"},
+                    {"key": "C", "text": "Watt"},
+                    {"key": "D", "text": "Pascal"},
+                ],
+                "correct_answer": "B",
+                "solution": "Force is measured in Newton (N).",
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_q1, 201)
+
+        # Student starts & submits early -> response MUST mask score, rank, summary, and solutions
+        st_start, att_start = self.api("POST", f"/api/exams/{manual_exam_id}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_start, 200)
+        att_id = att_start["attempt_id"]
+        qid = str(att_start["exam"]["sections"][0]["questions"][0]["id"])
+
+        st_sub, sub_res = self.api(
+            "POST",
+            f"/api/attempts/{att_id}/submit",
+            {"answers": {qid: "B"}, "total_time_spent_seconds": 25},
+            token=stu_tok,
+        )
+        self.assertEqual(st_sub, 200)
+        self.assertFalse(sub_res["results_released"])
+        self.assertEqual(sub_res["status"], "submitted")
+        self.assertEqual(sub_res["attempted_count"], 1)
+        self.assertNotIn("summary", sub_res)
+        self.assertNotIn("solutions", sub_res)
+        self.assertNotIn("toppers", sub_res)
+
+        # GET /api/attempts/<id>/result stays masked for student, while admin can inspect full analytics
+        st_r_stu, r_stu = self.api("GET", f"/api/attempts/{att_id}/result", token=stu_tok)
+        self.assertEqual(st_r_stu, 200)
+        self.assertFalse(r_stu["results_released"])
+        self.assertNotIn("solutions", r_stu)
+
+        st_r_adm, r_adm = self.api("GET", f"/api/attempts/{att_id}/result", token=adm_tok)
+        self.assertEqual(st_r_adm, 200)
+        self.assertEqual(r_adm["summary"]["total_score"], 4.0)
+
+        # Student attempt history masks score/rank while unreleased
+        st_hist, hist = self.api("GET", "/api/student/attempts", token=stu_tok)
+        self.assertEqual(st_hist, 200)
+        matched_hist = [h for h in hist["attempts"] if h["id"] == att_id][0]
+        self.assertFalse(matched_hist["results_released"])
+        self.assertIsNone(matched_hist["total_score"])
+
+        # Student has 0 notifications before release
+        st_n0, n0 = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n0, 200)
+        self.assertEqual(n0["unread_count"], 0)
+
+        # Admin releases results -> student gets unread notification & unlocked full scorecard
+        st_rel, rel_res = self.api("POST", f"/api/admin/exams/{manual_exam_id}/release-results", {}, token=adm_tok)
+        self.assertEqual(st_rel, 200)
+        self.assertEqual(rel_res["notified_count"], 1)
+
+        st_n1, n1 = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n1, 200)
+        self.assertEqual(n1["unread_count"], 1)
+        self.assertEqual(n1["notifications"][0]["exam_id"], manual_exam_id)
+
+        st_r_unlocked, r_unlocked = self.api("GET", f"/api/attempts/{att_id}/result", token=stu_tok)
+        self.assertEqual(st_r_unlocked, 200)
+        self.assertTrue(r_unlocked["results_released"])
+        self.assertEqual(r_unlocked["summary"]["total_score"], 4.0)
+        self.assertEqual(len(r_unlocked["solutions"]), 1)
+
+        # Mark notifications read clears unread badge
+        st_rd, rd_res = self.api("POST", "/api/notifications/read", {"mark_all": True}, token=stu_tok)
+        self.assertEqual(st_rd, 200)
+        self.assertEqual(rd_res["unread_count"], 0)
+
+        # 2. Scheduled auto-release flow
+        st_ex2, ex2_res = self.api(
+            "POST",
+            "/api/admin/exams",
+            {
+                "title": "Scheduled Auto Release Live Test",
+                "description": "Auto unlocks after countdown",
+                "subject": "Math",
+                "total_time_seconds": 300,
+                "status": "live",
+                "result_release_mode": "scheduled",
+                "result_release_delay_minutes": 60,
+                "sections": [
+                    {
+                        "title": "Algebra",
+                        "question_type": "single_choice",
+                        "marks_per_question": 1,
+                        "negative_marks": 0,
+                    }
+                ],
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_ex2, 201)
+        sched_exam_id = ex2_res["exam"]["id"]
+        sched_sec_id = ex2_res["exam"]["sections"][0]["id"]
+        self.assertEqual(ex2_res["exam"]["result_release_mode"], "scheduled")
+        self.assertTrue(ex2_res["exam"]["result_release_at"])
+
+        st_q2, _ = self.api(
+            "POST",
+            f"/api/admin/sections/{sched_sec_id}/questions",
+            {
+                "prompt": "2 + 3 = ?",
+                "options": [
+                    {"key": "A", "text": "4"},
+                    {"key": "B", "text": "5"},
+                    {"key": "C", "text": "6"},
+                    {"key": "D", "text": "7"},
+                ],
+                "correct_answer": "B",
+                "solution": "2 + 3 equals 5.",
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_q2, 201)
+
+        st_s2, s2_res = self.api("POST", f"/api/exams/{sched_exam_id}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_s2, 200)
+        att2_id = s2_res["attempt_id"]
+        qid2 = str(s2_res["exam"]["sections"][0]["questions"][0]["id"])
+        st_sub2, sub2 = self.api("POST", f"/api/attempts/{att2_id}/submit", {"answers": {qid2: "B"}}, token=stu_tok)
+        self.assertEqual(st_sub2, 200)
+        self.assertFalse(sub2["results_released"])
+        self.assertEqual(sub2["result_release_mode"], "scheduled")
+
+        # Backdate scheduled release timestamp -> hitting notifications auto-releases & creates notification
+        conn = database.get_connection(self.db_path)
+        try:
+            past_iso = (datetime.now(timezone.utc) - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            conn.execute("UPDATE exams SET result_release_at = ? WHERE id = ?", (past_iso, sched_exam_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+        st_n2, n2 = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n2, 200)
+        self.assertEqual(n2["unread_count"], 1)
+        self.assertEqual(n2["notifications"][0]["exam_id"], sched_exam_id)
+
+        st_r2, r2 = self.api("GET", f"/api/attempts/{att2_id}/result", token=stu_tok)
+        self.assertEqual(st_r2, 200)
+        self.assertTrue(r2["results_released"])
+        self.assertEqual(len(r2["solutions"]), 1)
+
+        # 3. Admin overview & badges performance endpoints + bulk admin exams loader
+        st_ov, ov = self.api("GET", "/api/admin/overview", token=adm_tok)
+        self.assertEqual(st_ov, 200)
+        self.assertIn("total_exams", ov["stats"])
+        self.assertGreaterEqual(ov["stats"]["total_exams"], 3)
+        st_bd, bd = self.api("GET", "/api/admin/badges", token=adm_tok)
+        self.assertEqual(st_bd, 200)
+        self.assertIn("live_candidates_count", bd)
+        self.assertIn("frozen_count", bd)
+        st_exlist, exlist = self.api("GET", "/api/admin/exams", token=adm_tok)
+        self.assertEqual(st_exlist, 200)
+        self.assertGreaterEqual(len(exlist["exams"]), 3)
+
+        # 4. Turso deferred PRAGMA foreign_keys = ON eliminates extra HTTP call on connection open
+        prev_url = os.environ.get("TURSO_DATABASE_URL")
+        prev_tok = os.environ.get("TURSO_AUTH_TOKEN")
+        try:
+            os.environ["TURSO_DATABASE_URL"] = "libsql://perf-demo.turso.io"
+            os.environ["TURSO_AUTH_TOKEN"] = "tok-perf"
+            calls = []
+
+            class _FakeResp:
+                def __init__(self, n):
+                    self._raw = json.dumps({
+                        "baton": None,
+                        "results": [{"type": "ok", "response": {"result": {"cols": [{"name": "ok"}], "rows": [[{"type": "integer", "value": "1"}]], "affected_row_count": 0}}} for _ in range(n)],
+                    }).encode("utf-8")
+                def read(self):
+                    return self._raw
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+
+            def fake_urlopen(req, timeout=12.0):
+                payload = json.loads(req.data.decode("utf-8"))
+                calls.append([r.get("type") + ":" + ((r.get("stmt") or {}).get("sql", "")) for r in payload["requests"]])
+                return _FakeResp(len(payload["requests"]))
+
+            with mock.patch("turso_db.urllib.request.urlopen", side_effect=fake_urlopen):
+                tconn = database.get_connection()
+                self.assertEqual(len(calls), 0)
+                tconn.execute("SELECT 1").fetchall()
+                tconn.close()
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0], ["execute:PRAGMA foreign_keys = ON;", "execute:SELECT 1"])
+        finally:
+            if prev_url is not None:
+                os.environ["TURSO_DATABASE_URL"] = prev_url
+            else:
+                os.environ.pop("TURSO_DATABASE_URL", None)
+            if prev_tok is not None:
+                os.environ["TURSO_AUTH_TOKEN"] = prev_tok
+            else:
+                os.environ.pop("TURSO_AUTH_TOKEN", None)
+
+        # 5. Served frontend exposes offline freeze/submit locks, notification bell & 3-tab result UI
+        for asset_path, markers in [
+            ("/index.html", ["nav-notif-btn", "nav-notif-badge", "pending-submit-overlay"]),
+            ("/js/app.js", ["NotifState", "toggleNotificationsPopover", "flushPendingSubmissionsQueue"]),
+            ("/js/student.js", ["syncOfflineFreezeToServer", "showPendingSubmitOverlay", "result-panel-overview", "result-panel-solutions", "result-panel-analysis", "switchResultTab"]),
+            ("/js/admin.js", ["releaseExamResultsNow", "result_release_mode", "onResultReleaseModeChange"]),
+            ("/css/styles.css", [".nav-notif-btn", ".notif-popover", ".result-tab-panel"]),
+        ]:
+            st_a, body_a, _ = invoke_handler("GET", asset_path)
+            self.assertEqual(st_a, 200)
+            for mk in markers:
+                self.assertIn(mk, body_a, f"{mk} missing in {asset_path}")
 
 
 if __name__ == "__main__":

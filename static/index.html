@@ -10,7 +10,7 @@
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" href="/favicon.png" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/css/styles.css?v=6" />
+  <link rel="stylesheet" href="/css/styles.css?v=7" />
 </head>
 <body>
   <div class="top-loading-bar" id="top-loading-bar" aria-hidden="true"></div>
@@ -64,6 +64,25 @@
       </nav>
 
       <div class="nav-right-cluster">
+        <div class="notif-wrap hidden" id="nav-notif-wrap">
+          <button class="btn btn-ghost btn-sm nav-notif-btn" id="nav-notif-btn" type="button" title="Notifications" aria-label="Notifications" onclick="toggleNotificationsPopover(event)">
+            <svg class="nav-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"></path>
+              <path d="M13.73 21a2 2 0 0 1-3.46 0"></path>
+            </svg>
+            <span class="notif-badge hidden" id="nav-notif-badge">0</span>
+          </button>
+          <div class="notif-popover hidden" id="nav-notif-popover">
+            <div class="notif-popover-head">
+              <strong>Notifications</strong>
+              <button class="btn btn-ghost btn-sm" type="button" onclick="markAllNotificationsRead()">Mark all read</button>
+            </div>
+            <div class="notif-list" id="nav-notif-list">
+              <div class="muted" style="padding:12px; font-size:0.84rem;">No notifications yet.</div>
+            </div>
+          </div>
+        </div>
+
         <button class="btn btn-ghost btn-sm nav-help-btn" id="btn-open-help" type="button" title="Help &amp; User Guide" aria-label="Help and User Guide">
           <svg class="nav-icon-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="10"></circle>
@@ -357,12 +376,30 @@
     </div>
   </div>
 
+  <!-- Pending Offline / Retry Submission Lock Overlay -->
+  <div class="freeze-overlay hidden" id="pending-submit-overlay">
+    <div class="freeze-card" style="border-color:rgba(245,158,11,0.7);">
+      <div class="freeze-badge" style="background:rgba(245,158,11,0.18); color:#fcd34d; border-color:rgba(245,158,11,0.5);">EXAM LOCKED • SUBMISSION QUEUED OFFLINE</div>
+      <h2 id="pending-submit-title" style="margin:12px 0 8px; color:#fde68a;">Waiting for Network to Finalize Submission</h2>
+      <p id="pending-submit-msg" style="margin:0 0 18px; color:#e2e8f0; font-size:0.95rem;">
+        Your exam time ended or submission was triggered while the network was unavailable. Your answers and timings are safely saved on this device and locked against edits.
+      </p>
+      <div class="freeze-timer-box" style="border-color:rgba(245,158,11,0.35);">
+        <span class="muted" style="font-size:0.78rem; letter-spacing:0.1em; display:block;">SUBMISSION STATUS</span>
+        <strong id="pending-submit-status" class="mono" style="font-size:1.1rem; color:#fcd34d;">Retrying automatically...</strong>
+      </div>
+      <div style="margin-top:18px; display:flex; gap:10px; flex-wrap:wrap;">
+        <button class="btn btn-primary btn-lg w-full" id="pending-submit-retry-btn" type="button" onclick="retryPendingSubmissionNow()">Retry Submit Now</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/js/api.js?v=6"></script>
-  <script src="/js/student.js?v=6"></script>
-  <script src="/js/admin.js?v=6"></script>
-  <script src="/js/app.js?v=6"></script>
+  <script src="/js/api.js?v=7"></script>
+  <script src="/js/student.js?v=7"></script>
+  <script src="/js/admin.js?v=7"></script>
+  <script src="/js/app.js?v=7"></script>
 </body>
 </html>

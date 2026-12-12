@@ -4,9 +4,14 @@ let ExamSession = null;
 let RunnerTimerHandle = null;
 let FreezePollHandle = null;
 let FreezeClockHandle = null;
+let PendingSubmitRetryHandle = null;
+let PendingReleaseCountdownHandle = null;
 let LastSolutionFilter = "all";
 let LastSolutionSectionFilter = "all";
+let LastResultTab = "overview";
 let _OfflineFlushBound = false;
+
+const PENDING_SUBMIT_QUEUE_KEY = "openbook_pending_submissions";
 
 function _draftStorageKey(attemptId) {
   return attemptId ? `openbook_draft_${attemptId}` : null;
@@ -30,6 +35,11 @@ function saveLocalDraftBackup(synced = false) {
         activeSecIdx: ExamSession.activeSecIdx || 0,
         activeQIdx: ExamSession.activeQIdx || 0,
         proctorWarnings: ExamSession.proctorWarnings || 0,
+        frozen: Boolean(ExamSession.frozen),
+        freezeReason: ExamSession.freezeReason || "",
+        offlineFrozenPending: Boolean(ExamSession.offlineFrozenPending),
+        pendingSubmit: Boolean(ExamSession.pendingSubmit),
+        pendingSubmitReason: ExamSession.pendingSubmitReason || "",
         synced: Boolean(synced),
         updatedAt: Date.now(),
       })
@@ -54,11 +64,70 @@ function readLocalDraftBackup(attemptId) {
 
 function clearLocalDraftBackup(attemptId) {
   const key = _draftStorageKey(attemptId);
-  if (!key) return;
+  if (key) {
+    try {
+      localStorage.removeItem(key);
+    } catch {
+      // Ignore
+    }
+  }
+  removePendingSubmissionEntry(attemptId);
+}
+
+function readPendingSubmissionsMap() {
   try {
-    localStorage.removeItem(key);
+    const raw = localStorage.getItem(PENDING_SUBMIT_QUEUE_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function savePendingSubmissionEntry(entry) {
+  if (!entry || !entry.attemptId) return;
+  try {
+    const map = readPendingSubmissionsMap();
+    map[String(entry.attemptId)] = entry;
+    localStorage.setItem(PENDING_SUBMIT_QUEUE_KEY, JSON.stringify(map));
   } catch {
     // Ignore
+  }
+}
+
+function removePendingSubmissionEntry(attemptId) {
+  if (!attemptId) return;
+  try {
+    const map = readPendingSubmissionsMap();
+    if (String(attemptId) in map) {
+      delete map[String(attemptId)];
+      localStorage.setItem(PENDING_SUBMIT_QUEUE_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+async function flushPendingSubmissionsQueue() {
+  if (!window.AppState.token || !window.AppState.user || window.AppState.user.role === "admin") return;
+  const map = readPendingSubmissionsMap();
+  const entries = Object.values(map).filter((e) => !e.userId || e.userId === window.AppState.user.id);
+  for (const entry of entries) {
+    try {
+      await apiRequest(
+        "POST",
+        `/api/attempts/${entry.attemptId}/submit`,
+        entry.payload,
+        { silent: true }
+      );
+      clearLocalDraftBackup(entry.attemptId);
+      showToast("Queued offline exam submission completed!", "success");
+    } catch (err) {
+      if (err && err.status && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+        // Attempt was already submitted or rejected permanently
+        clearLocalDraftBackup(entry.attemptId);
+      }
+    }
   }
 }
 
@@ -117,10 +186,22 @@ function ensureOfflineSyncListeners() {
   _OfflineFlushBound = true;
   window.addEventListener("online", () => {
     if (ExamSession && !ExamSession.practiceMode && ExamSession.attemptId) {
+      if (ExamSession.pendingSubmit) {
+        retryPendingSubmissionNow();
+        return;
+      }
+      if (ExamSession.frozen && ExamSession.offlineFrozenPending) {
+        syncOfflineFreezeToServer().then((ok) => {
+          if (ok) showToast("Connection restored — freeze lock synced.", "info");
+        });
+        return;
+      }
       updateRunnerSyncBadge("syncing");
       saveRunnerProgressSilent().then((ok) => {
         if (ok) showToast("Connection restored — answers synced to cloud.", "success");
       });
+    } else {
+      flushPendingSubmissionsQueue();
     }
   });
   window.addEventListener("offline", () => {
@@ -237,6 +318,15 @@ function stopRunnerTimer() {
   }
   stopProctoringListeners();
   stopFreezeMonitor();
+  stopPendingSubmitOverlay();
+}
+
+function stopPendingSubmitOverlay() {
+  if (PendingSubmitRetryHandle) {
+    clearInterval(PendingSubmitRetryHandle);
+    PendingSubmitRetryHandle = null;
+  }
+  document.getElementById("pending-submit-overlay")?.classList.add("hidden");
 }
 
 function stopFreezeMonitor() {
@@ -418,18 +508,11 @@ async function handleProctorReturn() {
   await tryRequestFullscreen();
 }
 
-async function triggerProctorFreeze(reason) {
-  if (!ExamSession || ExamSession.submitting || ExamSession.frozen) return;
-  ExamSession.frozen = true;
-  if (RunnerTimerHandle) {
-    clearInterval(RunnerTimerHandle);
-    RunnerTimerHandle = null;
-  }
-  stopProctoringListeners();
-
+async function syncOfflineFreezeToServer() {
+  if (!ExamSession || !ExamSession.attemptId || !ExamSession.frozen) return false;
   try {
     const st = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/freeze`, {
-      reason,
+      reason: ExamSession.freezeReason || "Tab switching / Unfair means detected",
       answers: ExamSession.answers,
       review_flags: ExamSession.reviewFlags,
       question_times: ExamSession.questionTimes,
@@ -439,17 +522,66 @@ async function triggerProctorFreeze(reason) {
       current_section_index: ExamSession.activeSecIdx || 0,
       current_question_index: ExamSession.activeQIdx || 0,
     });
+    ExamSession.offlineFrozenPending = false;
+    saveLocalDraftBackup(true);
+    const noteEl = document.getElementById("freeze-status-note");
+    if (noteEl && st.is_frozen) {
+      noteEl.innerHTML = `Your answers and remaining time have been locked. Please wait for the Administrator to review and either <strong>Resume</strong> or <strong>Finish</strong> your test. If no action is taken before the timer expires, your test will auto-submit.`;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function triggerProctorFreeze(reason) {
+  if (!ExamSession || ExamSession.submitting || ExamSession.frozen) return;
+  ExamSession.frozen = true;
+  ExamSession.freezeReason = reason || "Tab switching / Unfair means detected";
+  ExamSession.offlineFrozenPending = true;
+  if (RunnerTimerHandle) {
+    clearInterval(RunnerTimerHandle);
+    RunnerTimerHandle = null;
+  }
+  stopProctoringListeners();
+  saveLocalDraftBackup(false);
+
+  const exam = ExamSession.exam;
+  const estRem =
+    exam && exam.timing_mode !== "unrestricted" && exam.total_time_seconds > 0
+      ? Math.max(0, exam.total_time_seconds - (ExamSession.totalElapsed || 0))
+      : null;
+
+  showFrozenLockScreen({
+    attempt_id: ExamSession.attemptId,
+    is_frozen: true,
+    freeze_reason: ExamSession.freezeReason,
+    remaining_seconds: estRem,
+    status: "in_progress",
+    offline_pending: true,
+  });
+
+  try {
+    const st = await apiRequest("POST", `/api/attempts/${ExamSession.attemptId}/freeze`, {
+      reason: ExamSession.freezeReason,
+      answers: ExamSession.answers,
+      review_flags: ExamSession.reviewFlags,
+      question_times: ExamSession.questionTimes,
+      section_times: ExamSession.sectionTimes,
+      total_time_spent_seconds: ExamSession.totalElapsed,
+      proctor_warnings: ExamSession.proctorWarnings || 1,
+      current_section_index: ExamSession.activeSecIdx || 0,
+      current_question_index: ExamSession.activeQIdx || 0,
+    });
+    ExamSession.offlineFrozenPending = false;
     saveLocalDraftBackup(true);
     showFrozenLockScreen(st);
-  } catch (err) {
-    showToast(err.message, "error");
-    showFrozenLockScreen({
-      attempt_id: ExamSession.attemptId,
-      is_frozen: true,
-      freeze_reason: reason,
-      remaining_seconds: null,
-      status: "in_progress",
-    });
+  } catch {
+    // Screen stays locked locally; FreezePollHandle + online event will sync automatically when network returns
+    const noteEl = document.getElementById("freeze-status-note");
+    if (noteEl) {
+      noteEl.innerHTML = `<strong>Network Offline:</strong> Your screen is locked locally and your answers are safely saved. Freeze state will sync automatically to the server as soon as connection returns.`;
+    }
   }
 }
 
@@ -466,6 +598,11 @@ function showFrozenLockScreen(st) {
   reasonTitle.textContent = "Unfair Means Detected — Exam Frozen";
   reasonDetail.textContent = st.freeze_reason || "Tab switching or fullscreen exit detected.";
   noteEl.classList.remove("hidden");
+  if (st.offline_pending) {
+    noteEl.innerHTML = `<strong>Syncing Freeze State:</strong> Screen is locked locally and answers are backed up. Will sync with Administrator as soon as network is reachable.`;
+  } else {
+    noteEl.innerHTML = `Your answers and remaining time have been locked. Please wait for the Administrator to review and either <strong>Resume</strong> or <strong>Finish</strong> your test. If no action is taken before the timer expires, your test will auto-submit.`;
+  }
   resumedActions.classList.add("hidden");
   overlay.classList.remove("hidden");
 
@@ -492,13 +629,18 @@ function showFrozenLockScreen(st) {
       return;
     }
     try {
-      const live = await apiRequest("GET", `/api/attempts/${ExamSession.attemptId}/status`);
+      if (ExamSession.offlineFrozenPending) {
+        const synced = await syncOfflineFreezeToServer();
+        if (!synced) return;
+      }
+      const live = await apiRequest("GET", `/api/attempts/${ExamSession.attemptId}/status`, null, { silent: true });
       if (live.remaining_seconds !== null && live.remaining_seconds !== undefined) {
         remLocal = live.remaining_seconds;
         updateFreezeClock();
       }
       if (live.status === "submitted") {
         const finishedAttemptId = ExamSession.attemptId;
+        clearLocalDraftBackup(finishedAttemptId);
         ExamSession = null;
         stopRunnerTimer();
         await exitFullscreenSafely();
@@ -521,6 +663,8 @@ function showFrozenLockScreen(st) {
           await ensureFullscreenBeforeExam();
           if (!ExamSession) return;
           ExamSession.frozen = false;
+          ExamSession.offlineFrozenPending = false;
+          ExamSession.freezeReason = "";
           ExamSession.proctorWarnings = 0;
           ExamSession.totalElapsed = Number(live.total_time_spent_seconds ?? ExamSession.totalElapsed);
           ExamSession.sectionTimes = live.section_time_spent || ExamSession.sectionTimes;
@@ -541,7 +685,7 @@ function showFrozenLockScreen(st) {
     } catch {
       // Transient network poll error; retry next tick
     }
-  }, 2000);
+  }, 2500);
 }
 
 window.StudentActiveTab = "live";
@@ -673,23 +817,24 @@ async function fetchAndRenderStudentHistory() {
               </thead>
               <tbody>
                 ${submitted
-                  .map(
-                    (a) => `
+                  .map((a) => {
+                    const pendingRel = a.results_released === false;
+                    return `
                   <tr class="clickable-row" style="cursor:pointer" onclick="viewAttemptResult(${a.id})" title="Click to open detailed analysis">
                     <td><strong>${escapeHtml(a.exam_title)}</strong></td>
                     <td>
                       <span class="badge badge-indigo">${escapeHtml(a.subject)}</span>
                       <span class="badge badge-cyan">${escapeHtml(a.exam_target_category || "General")}</span>
                     </td>
-                    <td class="mono"><strong>${a.total_score}</strong> / ${a.max_score}</td>
-                    <td class="mono">${a.percentage}%</td>
-                    <td class="mono"><strong>${a.rank ? `#${a.rank} / ${a.total_candidates}` : "--"}</strong></td>
+                    <td class="mono">${pendingRel ? `<span class="badge badge-amber">Pending Release</span>` : `<strong>${a.total_score}</strong> / ${a.max_score}`}</td>
+                    <td class="mono">${pendingRel ? "--" : `${a.percentage}%`}</td>
+                    <td class="mono"><strong>${pendingRel ? "--" : a.rank ? `#${a.rank} / ${a.total_candidates}` : "--"}</strong></td>
                     <td class="mono">${formatReadableTime(a.total_time_spent_seconds)}</td>
                     <td>
-                      <button class="btn btn-outline btn-sm" type="button" onclick="event.stopPropagation(); viewAttemptResult(${a.id})">Detailed Analysis</button>
+                      <button class="btn btn-outline btn-sm" type="button" onclick="event.stopPropagation(); viewAttemptResult(${a.id})">${pendingRel ? "View Status" : "Detailed Analysis"}</button>
                     </td>
-                  </tr>`
-                  )
+                  </tr>`;
+                  })
                   .join("")}
               </tbody>
             </table>
@@ -725,7 +870,9 @@ function renderExamCardHtml(ex, isAuthenticatedPortal = false) {
     ? `Attempts: ${attStat.used_attempts}/${attStat.max_attempts === 0 ? "∞" : attStat.max_attempts}`
     : `${ex.attempt_count} attempts`;
   const userScoreNote = ex.user_best_attempt
-    ? `<span class="badge badge-cyan">Live Best: ${ex.user_best_attempt.total_score}/${ex.user_best_attempt.max_score}</span> <span class="muted" style="font-size:0.78rem">${attLimitTxt}</span>`
+    ? ex.user_best_attempt.results_released === false
+      ? `<span class="badge badge-amber">Submitted • Results Pending</span> <span class="muted" style="font-size:0.78rem">${attLimitTxt}</span>`
+      : `<span class="badge badge-cyan">Live Best: ${ex.user_best_attempt.total_score}/${ex.user_best_attempt.max_score}</span> <span class="muted" style="font-size:0.78rem">${attLimitTxt}</span>`
     : `<span class="muted" style="font-size:0.8rem">${attLimitTxt}</span>`;
 
   let actionBtn = "";
@@ -1035,13 +1182,18 @@ async function startExamAttempt(examId, forceNew = false) {
       lockedSections: new Set(),
       proctorWarnings: data.proctor_warnings || 0,
       frozen: Boolean(data.is_frozen),
+      freezeReason: data.freeze_reason || "",
+      offlineFrozenPending: false,
+      pendingSubmit: false,
+      pendingSubmitReason: "",
+      dirty: false,
       submitting: false,
       mobilePaletteOpen: false,
       syncStatus: navigator.onLine ? "synced" : "offline",
     };
 
     const localDraft = readLocalDraftBackup(data.attempt_id);
-    if (localDraft && !localDraft.synced && !data.is_frozen) {
+    if (localDraft && (!localDraft.synced || localDraft.pendingSubmit || localDraft.offlineFrozenPending) && !data.is_frozen) {
       let mergedAny = false;
       Object.entries(localDraft.answers || {}).forEach(([qk, val]) => {
         if (val !== null && val !== undefined && val !== "" && !(Array.isArray(val) && val.length === 0)) {
@@ -1074,13 +1226,23 @@ async function startExamAttempt(examId, forceNew = false) {
       if (Number(localDraft.proctorWarnings || 0) > (ExamSession.proctorWarnings || 0)) {
         ExamSession.proctorWarnings = Number(localDraft.proctorWarnings);
       }
+      if (localDraft.frozen && localDraft.offlineFrozenPending) {
+        ExamSession.frozen = true;
+        ExamSession.offlineFrozenPending = true;
+        ExamSession.freezeReason = localDraft.freezeReason || "Tab switching / Unfair means detected";
+      }
+      if (localDraft.pendingSubmit) {
+        ExamSession.pendingSubmit = true;
+        ExamSession.pendingSubmitReason = localDraft.pendingSubmitReason || "";
+      }
       if (mergedAny) {
+        ExamSession.dirty = true;
         ExamSession.syncStatus = "offline";
         showToast("Recovered unsynced local backup from previous session.", "info");
       }
     }
     ensureOfflineSyncListeners();
-    saveLocalDraftBackup(ExamSession.syncStatus === "synced");
+    saveLocalDraftBackup(ExamSession.syncStatus === "synced" && !ExamSession.dirty);
 
     // Enforce forward-only section locks on resume
     for (let i = 0; i < ExamSession.activeSecIdx; i++) {
@@ -1102,19 +1264,40 @@ async function startExamAttempt(examId, forceNew = false) {
 
     navigateTo("exam-runner");
     renderExamRunner();
-    if (data.is_frozen) {
-      const live = await apiRequest("GET", `/api/attempts/${data.attempt_id}/status`);
-      if (live.status === "submitted") {
-        ExamSession = null;
-        await exitFullscreenSafely();
-        await viewAttemptResult(data.attempt_id);
-        return;
+    if (ExamSession.pendingSubmit) {
+      showPendingSubmitOverlay(ExamSession.pendingSubmitReason);
+      retryPendingSubmissionNow();
+      return;
+    }
+    if (data.is_frozen || ExamSession.frozen) {
+      if (ExamSession.offlineFrozenPending) {
+        await syncOfflineFreezeToServer();
       }
-      showFrozenLockScreen(live);
+      try {
+        const live = await apiRequest("GET", `/api/attempts/${data.attempt_id}/status`);
+        if (live.status === "submitted") {
+          clearLocalDraftBackup(data.attempt_id);
+          ExamSession = null;
+          await exitFullscreenSafely();
+          await viewAttemptResult(data.attempt_id);
+          return;
+        }
+        showFrozenLockScreen(live);
+      } catch {
+        showFrozenLockScreen({
+          attempt_id: data.attempt_id,
+          is_frozen: true,
+          freeze_reason: ExamSession.freezeReason || "Unfair means detected",
+          remaining_seconds: null,
+          offline_pending: true,
+        });
+      }
     } else {
       startRunnerTicker();
       startProctoringListeners();
-      saveRunnerProgressSilent();
+      if (ExamSession.dirty) {
+        saveRunnerProgressSilent();
+      }
     }
   } catch (err) {
     showToast(err.message, "error");
@@ -1127,9 +1310,10 @@ function startRunnerTicker() {
     RunnerTimerHandle = null;
   }
   let autoSaveCounter = 0;
+  let dirtySaveCounter = 0;
 
   RunnerTimerHandle = setInterval(async () => {
-    if (!ExamSession || ExamSession.submitting) return;
+    if (!ExamSession || ExamSession.submitting || ExamSession.frozen || ExamSession.pendingSubmit) return;
     const exam = ExamSession.exam;
     const sec = exam.sections[ExamSession.activeSecIdx];
     const q = sec?.questions[ExamSession.activeQIdx];
@@ -1145,11 +1329,13 @@ function startRunnerTicker() {
     }
 
     updateTimerDisplay();
-    saveLocalDraftBackup(ExamSession.syncStatus === "synced");
+    saveLocalDraftBackup(ExamSession.syncStatus === "synced" && !ExamSession.dirty);
 
     autoSaveCounter += 1;
-    if (autoSaveCounter >= 5) {
+    dirtySaveCounter += 1;
+    if ((ExamSession.dirty && dirtySaveCounter >= 3) || autoSaveCounter >= 12) {
       autoSaveCounter = 0;
+      dirtySaveCounter = 0;
       saveRunnerProgressSilent();
     }
 
@@ -1157,7 +1343,7 @@ function startRunnerTicker() {
     if (exam.timing_mode === "overall" && exam.total_time_seconds > 0) {
       if (ExamSession.totalElapsed >= exam.total_time_seconds) {
         showToast("Time expired! Auto-submitting your exam...", "info");
-        await finalizeExamSubmission(true);
+        await finalizeExamSubmission(true, "Auto-submitted: Exam timer expired");
       }
     } else if (exam.timing_mode === "per_section" && sec && sec.time_limit_seconds > 0) {
       const spentInSec = ExamSession.sectionTimes[String(sec.id)] || 0;
@@ -1167,11 +1353,12 @@ function startRunnerTicker() {
           showToast(`Time up for ${sec.title}. Moving to next section!`, "info");
           ExamSession.activeSecIdx += 1;
           ExamSession.activeQIdx = 0;
+          ExamSession.dirty = true;
           await saveRunnerProgressSilent();
           renderExamRunner();
         } else {
           showToast("Final section time expired! Auto-submitting your exam...", "info");
-          await finalizeExamSubmission(true);
+          await finalizeExamSubmission(true, "Auto-submitted: Final section timer expired");
         }
       }
     }
@@ -1218,7 +1405,7 @@ function updateTimerDisplay() {
 }
 
 async function saveRunnerProgressSilent() {
-  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId || ExamSession.submitting || ExamSession.frozen) return false;
+  if (!ExamSession || ExamSession.practiceMode || !ExamSession.attemptId || ExamSession.submitting || ExamSession.frozen || ExamSession.pendingSubmit) return false;
   saveLocalDraftBackup(false);
   updateRunnerSyncBadge("syncing");
   try {
@@ -1232,6 +1419,7 @@ async function saveRunnerProgressSilent() {
       current_section_index: ExamSession.activeSecIdx || 0,
       current_question_index: ExamSession.activeQIdx || 0,
     });
+    ExamSession.dirty = false;
     if (res && typeof res.total_time_spent_seconds === "number" && res.total_time_spent_seconds > ExamSession.totalElapsed) {
       ExamSession.totalElapsed = res.total_time_spent_seconds;
       updateTimerDisplay();
@@ -1250,6 +1438,7 @@ async function saveRunnerProgressSilent() {
         const live = await apiRequest("GET", `/api/attempts/${ExamSession.attemptId}/status`, null, { silent: true });
         if (live.status === "submitted") {
           const finId = ExamSession.attemptId;
+          clearLocalDraftBackup(finId);
           ExamSession = null;
           stopRunnerTimer();
           await exitFullscreenSafely();
@@ -1258,11 +1447,13 @@ async function saveRunnerProgressSilent() {
         }
         if (live.is_frozen) {
           ExamSession.frozen = true;
+          ExamSession.freezeReason = live.freeze_reason || "Frozen by Administrator";
           if (RunnerTimerHandle) {
             clearInterval(RunnerTimerHandle);
             RunnerTimerHandle = null;
           }
           stopProctoringListeners();
+          saveLocalDraftBackup(true);
           showFrozenLockScreen(live);
           return false;
         }
@@ -1506,6 +1697,7 @@ function selectSingleOptionByIdx(optIdx) {
   const opt = q?.options?.[optIdx];
   if (!opt) return;
   ExamSession.answers[String(q.id)] = opt.id;
+  ExamSession.dirty = true;
   saveLocalDraftBackup(false);
   updateRunnerSyncBadge("offline");
   renderExamRunner();
@@ -1523,6 +1715,7 @@ function toggleMultiOptionByIdx(optIdx) {
   if (idx >= 0) cur.splice(idx, 1);
   else cur.push(optId);
   ExamSession.answers[qk] = cur;
+  ExamSession.dirty = true;
   saveLocalDraftBackup(false);
   updateRunnerSyncBadge("offline");
   renderExamRunner();
@@ -1532,6 +1725,7 @@ function setTextAnswer(val) {
   const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
   const q = sec.questions[ExamSession.activeQIdx];
   ExamSession.answers[String(q.id)] = val;
+  ExamSession.dirty = true;
   saveLocalDraftBackup(false);
   updateRunnerSyncBadge("offline");
 }
@@ -1540,6 +1734,7 @@ function clearCurrentAnswer() {
   const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
   const q = sec.questions[ExamSession.activeQIdx];
   delete ExamSession.answers[String(q.id)];
+  ExamSession.dirty = true;
   saveLocalDraftBackup(false);
   updateRunnerSyncBadge("offline");
   renderExamRunner();
@@ -1550,12 +1745,14 @@ function toggleReviewFlag() {
   const q = sec.questions[ExamSession.activeQIdx];
   const qk = String(q.id);
   ExamSession.reviewFlags[qk] = !ExamSession.reviewFlags[qk];
+  ExamSession.dirty = true;
   saveLocalDraftBackup(false);
   renderExamRunner();
 }
 
 function jumpToQuestion(idx) {
   ExamSession.activeQIdx = idx;
+  ExamSession.dirty = true;
   saveRunnerProgressSilent();
   renderExamRunner();
 }
@@ -1563,6 +1760,7 @@ function jumpToQuestion(idx) {
 function prevQuestion() {
   if (ExamSession.activeQIdx > 0) {
     ExamSession.activeQIdx -= 1;
+    ExamSession.dirty = true;
     saveRunnerProgressSilent();
     renderExamRunner();
   }
@@ -1572,6 +1770,7 @@ function nextQuestion() {
   const sec = ExamSession.exam.sections[ExamSession.activeSecIdx];
   if (ExamSession.activeQIdx < sec.questions.length - 1) {
     ExamSession.activeQIdx += 1;
+    ExamSession.dirty = true;
     saveRunnerProgressSilent();
     renderExamRunner();
   }
@@ -1656,6 +1855,72 @@ async function confirmAndSubmitExam() {
   finalizeExamSubmission(false);
 }
 
+function showPendingSubmitOverlay(autoReason = "") {
+  stopPendingSubmitOverlay();
+  const overlay = document.getElementById("pending-submit-overlay");
+  const titleEl = document.getElementById("pending-submit-title");
+  const msgEl = document.getElementById("pending-submit-msg");
+  const statEl = document.getElementById("pending-submit-status");
+  if (!overlay) return;
+  if (titleEl) {
+    titleEl.textContent = autoReason ? "Time Expired — Exam Locked Offline" : "Submission Queued — Waiting for Network";
+  }
+  if (msgEl) {
+    msgEl.textContent =
+      "Your responses and exact timings are locked against changes and securely stored on this device. We will finalize your submission automatically as soon as connectivity returns.";
+  }
+  if (statEl) {
+    statEl.textContent = navigator.onLine ? "Retrying connection every 3s..." : "Offline — Waiting for connection...";
+  }
+  overlay.classList.remove("hidden");
+
+  PendingSubmitRetryHandle = setInterval(() => {
+    if (!ExamSession || !ExamSession.pendingSubmit) {
+      stopPendingSubmitOverlay();
+      return;
+    }
+    if (statEl) {
+      statEl.textContent = navigator.onLine ? "Retrying submission now..." : "Offline — Waiting for connection...";
+    }
+    if (navigator.onLine) {
+      retryPendingSubmissionNow(true);
+    }
+  }, 3000);
+}
+
+async function retryPendingSubmissionNow(silent = false) {
+  if (!ExamSession || !ExamSession.pendingSubmit || ExamSession.submitting) return;
+  ExamSession.submitting = true;
+  const submittedId = ExamSession.attemptId;
+  const payload = {
+    answers: ExamSession.answers,
+    review_flags: ExamSession.reviewFlags,
+    question_times: ExamSession.questionTimes,
+    section_times: ExamSession.sectionTimes,
+    total_time_spent_seconds: ExamSession.totalElapsed,
+    proctor_warnings: ExamSession.proctorWarnings || 0,
+    auto_submitted_reason: ExamSession.pendingSubmitReason || "",
+  };
+  try {
+    const result = await apiRequest("POST", `/api/attempts/${submittedId}/submit`, payload, { silent });
+    clearLocalDraftBackup(submittedId);
+    ExamSession = null;
+    stopPendingSubmitOverlay();
+    showToast("Queued exam submitted successfully!", "success");
+    renderResultReport(result);
+    navigateTo("result");
+  } catch (err) {
+    if (ExamSession) ExamSession.submitting = false;
+    const statEl = document.getElementById("pending-submit-status");
+    if (statEl) {
+      statEl.textContent = navigator.onLine ? `Server unreachable (${err.message || "retrying..."})` : "Offline — Waiting for connection...";
+    }
+    if (!silent) {
+      showToast("Still unable to reach server. Answers remain locked & safe locally.", "info");
+    }
+  }
+}
+
 async function finalizeExamSubmission(auto = false, autoReason = "") {
   if (!ExamSession || ExamSession.submitting) return;
   ExamSession.submitting = true;
@@ -1663,22 +1928,17 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
   const isPractice = Boolean(ExamSession.practiceMode);
   stopRunnerTimer();
   await exitFullscreenSafely();
-  try {
-    let result;
-    if (isPractice) {
-      result = await apiRequest("POST", `/api/practice/${ExamSession.exam.id}/evaluate`, {
+
+  const payload = isPractice
+    ? {
         answers: ExamSession.answers,
         question_times: ExamSession.questionTimes,
         section_times: ExamSession.sectionTimes,
         total_time_spent_seconds: ExamSession.totalElapsed,
         question_order: ExamSession.questionOrder,
         option_order: ExamSession.optionOrder,
-      });
-      ExamSession = null;
-      showToast("Practice session evaluated (not saved to DB).", "success");
-    } else {
-      const submittedId = ExamSession.attemptId;
-      result = await apiRequest("POST", `/api/attempts/${submittedId}/submit`, {
+      }
+    : {
         answers: ExamSession.answers,
         review_flags: ExamSession.reviewFlags,
         question_times: ExamSession.questionTimes,
@@ -1686,10 +1946,22 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
         total_time_spent_seconds: ExamSession.totalElapsed,
         proctor_warnings: pw,
         auto_submitted_reason: autoReason || "",
-      });
+      };
+
+  try {
+    let result;
+    if (isPractice) {
+      result = await apiRequest("POST", `/api/practice/${ExamSession.exam.id}/evaluate`, payload);
+      ExamSession = null;
+      showToast("Practice session evaluated (not saved to DB).", "success");
+    } else {
+      const submittedId = ExamSession.attemptId;
+      result = await apiRequest("POST", `/api/attempts/${submittedId}/submit`, payload);
       clearLocalDraftBackup(submittedId);
       ExamSession = null;
-      if (!auto) {
+      if (result.results_released === false) {
+        showToast("Test submitted! Waiting for results to be declared.", "success");
+      } else if (!auto) {
         showToast("Exam submitted & evaluated!", "success");
       } else if (autoReason) {
         showToast(autoReason, "error");
@@ -1698,15 +1970,35 @@ async function finalizeExamSubmission(auto = false, autoReason = "") {
     renderResultReport(result);
     navigateTo("result");
   } catch (err) {
+    if (isPractice) {
+      if (ExamSession) {
+        ExamSession.submitting = false;
+        startRunnerTicker();
+      }
+      showToast(err.message || "Evaluation failed. Please retry.", "error");
+      return;
+    }
+
+    if (err && err.status && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429) {
+      if (ExamSession) ExamSession.submitting = false;
+      showToast(err.message || "Unable to submit exam.", "error");
+      return;
+    }
+
     if (ExamSession) {
       ExamSession.submitting = false;
-      if (!isPractice) {
-        saveLocalDraftBackup(false);
-        updateRunnerSyncBadge("offline");
-      }
-      startRunnerTicker();
+      ExamSession.pendingSubmit = true;
+      ExamSession.pendingSubmitReason = autoReason || "";
+      saveLocalDraftBackup(false);
+      savePendingSubmissionEntry({
+        attemptId: ExamSession.attemptId,
+        userId: window.AppState.user?.id || null,
+        payload,
+        createdAt: Date.now(),
+      });
+      showPendingSubmitOverlay(autoReason);
     }
-    showToast(err.message || "Submission failed. Your answers remain saved locally — please retry.", "error");
+    showToast("Network unavailable — exam locked & queued for automatic submission.", "info");
   }
 }
 
@@ -1722,8 +2014,102 @@ async function viewAttemptResult(attemptId) {
 
 let LastResultData = null;
 
+function _stopPendingReleaseCountdown() {
+  if (PendingReleaseCountdownHandle) {
+    clearInterval(PendingReleaseCountdownHandle);
+    PendingReleaseCountdownHandle = null;
+  }
+}
+
+function switchResultTab(tabName) {
+  LastResultTab = tabName || "overview";
+  document.querySelectorAll("#result-tabs [data-res-tab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.resTab === LastResultTab);
+  });
+  document.querySelectorAll(".result-tab-panel").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.id !== `result-panel-${LastResultTab}`);
+  });
+}
+
 function renderResultReport(res) {
+  _stopPendingReleaseCountdown();
   LastResultData = res;
+  const backTarget = window.AppState.user?.role === "admin" ? "admin" : "student-dashboard";
+
+  if (res.results_released === false) {
+    const relMode = res.result_release_mode || "manual";
+    const relAt = res.result_release_at || "";
+    const relDateLabel = relAt ? new Date(relAt).toLocaleString() : "";
+    document.getElementById("result-content").innerHTML = `
+      <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+        <button class="btn btn-ghost btn-sm" onclick="navigateTo('${backTarget}')">&larr; Back to Dashboard</button>
+        <span class="badge badge-amber">SUBMITTED • AWAITING RESULT DECLARATION</span>
+      </div>
+
+      <div class="glass-card" style="max-width:760px; margin:0 auto; text-align:center; padding:32px 24px;">
+        <div class="badge badge-emerald" style="margin-bottom:12px;">TEST OVER • FINALLY SUBMITTED</div>
+        <h2 style="margin:0 0 8px;">${escapeHtml(res.exam_title)}</h2>
+        <p class="muted" style="margin:0 0 22px;">
+          Your answers have been securely recorded. Scores, rankings, and the official answer key are currently held until results are declared for all participants.
+        </p>
+
+        <div class="kpi-grid" style="text-align:left; margin-bottom:20px;">
+          <div class="kpi-card">
+            <div class="kpi-label">Questions Attempted</div>
+            <div class="kpi-value" style="color:var(--cyan)">${res.attempted_count ?? 0} <span style="font-size:1rem;color:var(--text-muted)">/ ${res.total_questions ?? 0}</span></div>
+            <div class="kpi-sub">${res.unattempted_count ?? 0} Skipped</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Time Spent</div>
+            <div class="kpi-value">${formatReadableTime(res.total_time_spent_seconds || 0)}</div>
+            <div class="kpi-sub">Submitted ${res.submitted_at ? new Date(res.submitted_at).toLocaleTimeString() : "just now"}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Release Status</div>
+            <div class="kpi-value" style="font-size:1.15rem; color:var(--amber);" id="pending-release-countdown">
+              ${relMode === "scheduled" && relAt ? "Scheduled" : "Pending Admin Approval"}
+            </div>
+            <div class="kpi-sub">${relMode === "scheduled" && relDateLabel ? `Opens: ${escapeHtml(relDateLabel)}` : "You'll be notified via the top bell icon"}</div>
+          </div>
+        </div>
+
+        ${
+          res.auto_submitted_reason
+            ? `<div class="demo-hint mb-12" style="text-align:left;"><strong>Submission Note:</strong> ${escapeHtml(res.auto_submitted_reason)}</div>`
+            : ""
+        }
+
+        <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-top:14px;">
+          <button class="btn btn-primary" type="button" onclick="viewAttemptResult(${res.attempt_id})">Check Release Status</button>
+          <button class="btn btn-outline" type="button" onclick="navigateTo('${backTarget}')">Return to Dashboard</button>
+        </div>
+      </div>
+    `;
+
+    if (relMode === "scheduled" && relAt) {
+      const targetMs = Date.parse(relAt);
+      const clockOffset = res.server_now ? Date.parse(res.server_now) - Date.now() : 0;
+      const updateRelCd = () => {
+        const cdEl = document.getElementById("pending-release-countdown");
+        if (!cdEl) {
+          _stopPendingReleaseCountdown();
+          return;
+        }
+        const remSec = Math.max(0, Math.ceil((targetMs - (Date.now() + clockOffset)) / 1000));
+        if (remSec <= 0) {
+          _stopPendingReleaseCountdown();
+          cdEl.textContent = "Releasing now...";
+          viewAttemptResult(res.attempt_id);
+          return;
+        }
+        cdEl.textContent = `In ${formatDuration(remSec)}`;
+      };
+      updateRelCd();
+      PendingReleaseCountdownHandle = setInterval(updateRelCd, 1000);
+    }
+    return;
+  }
+
   const isPractice = Boolean(res.is_practice);
   const s = res.summary;
   const rk = res.ranking || {};
@@ -1777,10 +2163,9 @@ function renderResultReport(res) {
         .join("")
     : "";
 
-  const backTarget = window.AppState.user?.role === "admin" ? "admin" : "student-dashboard";
-
   LastSolutionFilter = "all";
   LastSolutionSectionFilter = "all";
+  LastResultTab = "overview";
   const flaggedCount = (res.solutions || []).filter((sol) => sol.is_marked_for_review).length;
   const secFilterHtml =
     tu.sections && tu.sections.length > 1
@@ -1789,6 +2174,7 @@ function renderResultReport(res) {
           ${tu.sections.map((sec) => `<option value="${sec.section_id}">${escapeHtml(sec.title)}</option>`).join("")}
         </select>`
       : "";
+
   document.getElementById("result-content").innerHTML = `
     <div class="mb-20 print-hidden" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <button class="btn btn-ghost btn-sm" onclick="navigateTo('${backTarget}')">&larr; Back to Dashboard</button>
@@ -1800,7 +2186,7 @@ function renderResultReport(res) {
     </div>
 
     <div class="glass-card mb-20">
-      <span class="eyebrow">${isPractice ? "PRACTICE SELF-EVALUATION REPORT" : "EVALUATION REPORT"}</span>
+      <span class="eyebrow">${isPractice ? "PRACTICE SELF-EVALUATION REPORT" : "EVALUATION SCORECARD"}</span>
       <h2 style="margin:0 0 6px">${escapeHtml(res.exam_title)}</h2>
       <p class="muted" style="margin:0 0 18px">Candidate: <strong>${escapeHtml(res.user.username)}</strong> (${escapeHtml(res.user.campus_type)})</p>
       ${
@@ -1816,7 +2202,7 @@ function renderResultReport(res) {
 
       <div class="kpi-grid">
         <div class="kpi-card">
-          <div class="kpi-label">Final Score</div>
+          <div class="kpi-label">Total Marks</div>
           <div class="kpi-value" style="color:var(--cyan)">${s.total_score} <span style="font-size:1rem;color:var(--text-muted)">/ ${s.max_score}</span></div>
           <div class="kpi-sub">${s.percentage}% • +${s.positive_marks} / -${s.negative_deducted}</div>
         </div>
@@ -1844,150 +2230,134 @@ function renderResultReport(res) {
           <div class="kpi-sub">Avg ${tu.avg_seconds_per_question}s / question</div>
         </div>
       </div>
+    </div>
 
+    <div class="tab-pills mb-20 print-hidden" id="result-tabs">
+      <button type="button" class="tab-pill active" data-res-tab="overview" onclick="switchResultTab('overview')">Overview &amp; Toppers</button>
+      <button type="button" class="tab-pill" data-res-tab="solutions" onclick="switchResultTab('solutions')">Detailed Answers (${res.solutions.length})</button>
+      <button type="button" class="tab-pill" data-res-tab="analysis" onclick="switchResultTab('analysis')">Detailed Analysis</button>
+    </div>
+
+    <div id="result-panel-overview" class="result-tab-panel">
       ${
         !isPractice && res.leaderboard && res.leaderboard.length
-          ? `<div class="top5-rank-box mt-16" id="result-top5-panel">
-              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
-                <strong style="font-size:0.94rem">Top ${Math.min(5, res.leaderboard.length)} Students &amp; Marks (View Only)</strong>
-                <span class="muted" style="font-size:0.78rem">${res.leaderboard.length} total ranked candidate${res.leaderboard.length === 1 ? "" : "s"}</span>
+          ? `<div class="glass-card mb-20" id="result-top5-panel">
+              <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+                <h3 style="margin:0;">Toppers &amp; Cohort Rankings</h3>
+                <span class="muted" style="font-size:0.82rem">${res.leaderboard.length} ranked candidate${res.leaderboard.length === 1 ? "" : "s"}</span>
               </div>
               <div class="table-wrap">
-                <table class="data-table concise-table">
-                  <thead><tr><th>Rank</th><th>Student</th><th>Marks</th><th>Percentage</th></tr></thead>
-                  <tbody>
-                    ${res.leaderboard
-                      .slice(0, 5)
-                      .map(
-                        (r) => `
-                      <tr class="${r.user_id === res.user.id ? "highlight-row" : ""}">
-                        <td class="mono"><strong>#${r.rank}</strong></td>
-                        <td>${escapeHtml(r.username)} ${r.user_id === res.user.id ? `<span class="badge badge-cyan">YOU</span>` : ""}</td>
-                        <td class="mono"><strong>${r.total_score}</strong> / ${r.max_score}</td>
-                        <td class="mono">${r.percentage}%</td>
-                      </tr>`
-                      )
-                      .join("")}
-                  </tbody>
+                <table class="data-table">
+                  <thead>
+                    <tr><th>Rank</th><th>Candidate</th><th>Category</th><th>Score</th><th>%</th><th>Accuracy</th><th>Time</th></tr>
+                  </thead>
+                  <tbody>${leaderboardRows}</tbody>
                 </table>
               </div>
             </div>`
-          : ""
-      }
-    </div>
-
-    <!-- Peer Comparison & Time Utilization -->
-    <div class="${isPractice ? "" : "form-grid-2 "}mb-20">
-      ${
-        isPractice
-          ? ""
-          : `<div class="glass-card">
-              <h3 style="margin:0 0 14px">Peer Comparison Benchmark</h3>
-              <div class="mb-12">
-                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-                  <span>Your Score</span><strong class="mono">${pc.your_score} / ${s.max_score}</strong>
-                </div>
-                <div class="bar-track"><div class="bar-fill bar-cyan" style="width:${yourPctBar}%"></div></div>
-              </div>
-              <div class="mb-12">
-                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-                  <span>Cohort Average Score</span><strong class="mono">${pc.avg_score} (Median: ${pc.median_score})</strong>
-                </div>
-                <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${avgPctBar}%"></div></div>
-              </div>
-              <div class="mb-12">
-                <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-                  <span>Topper Score</span><strong class="mono">${pc.topper_score}</strong>
-                </div>
-                <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${topPctBar}%"></div></div>
-              </div>
-              <div class="demo-hint">
-                Accuracy: <strong>You ${pc.your_accuracy}%</strong> vs <strong>Cohort Avg ${pc.avg_accuracy}%</strong><br/>
-                Completion Time: <strong>You ${formatReadableTime(pc.your_time_seconds)}</strong> vs <strong>Avg ${formatReadableTime(pc.avg_time_seconds)}</strong> vs <strong>Topper ${formatReadableTime(pc.topper_time_seconds)}</strong>
-              </div>
+          : `<div class="glass-card mb-20">
+              <h3 style="margin:0 0 8px;">Practice Session Complete</h3>
+              <p class="muted" style="margin:0;">You scored <strong>${s.total_score} / ${s.max_score}</strong> (${s.percentage}%). Switch to <strong>Detailed Answers</strong> to inspect solutions or <strong>Detailed Analysis</strong> for section-wise time breakdown.</p>
             </div>`
       }
-
-      <div class="glass-card">
-        <h3 style="margin:0 0 14px">Time Utilization Breakdown</h3>
-        <div class="mb-12">
-          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-            <span>Time on Correct Answers</span><strong class="mono">${formatReadableTime(tu.time_on_correct_seconds)} (${pctTCorr}%)</strong>
-          </div>
-          <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${pctTCorr}%"></div></div>
-        </div>
-        <div class="mb-12">
-          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-            <span>Time on Incorrect Answers</span><strong class="mono">${formatReadableTime(tu.time_on_incorrect_seconds)} (${pctTIncorr}%)</strong>
-          </div>
-          <div class="bar-track"><div class="bar-fill bar-amber" style="width:${pctTIncorr}%"></div></div>
-        </div>
-        <div class="mb-12">
-          <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
-            <span>Time on Unattempted Questions</span><strong class="mono">${formatReadableTime(tu.time_on_unattempted_seconds)} (${pctTUnatt}%)</strong>
-          </div>
-          <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${pctTUnatt}%"></div></div>
-        </div>
-      </div>
     </div>
 
-    <!-- Section-wise Time & Score -->
-    <div class="glass-card mb-20">
-      <h3 style="margin:0 0 14px">${isPractice ? "Section-Wise Practice Breakdown" : "Section-Wise Score &amp; Time Utilization vs Peers"}</h3>
-      <div class="table-wrap">
-        <table class="data-table">
-          <thead>
-            <tr>
-              <th>Section</th>
-              <th>Your Score</th>
-              ${isPractice ? "" : "<th>Peer Avg Score</th>"}
-              <th>Accuracy</th>
-              <th>Breakdown</th>
-              <th>Your Time</th>
-              ${isPractice ? "" : "<th>Peer Avg Time</th>"}
-            </tr>
-          </thead>
-          <tbody>${secComparisonRows}</tbody>
-        </table>
-      </div>
-    </div>
-
-    ${
-      !isPractice && leaderboardRows
-        ? `<!-- Leaderboard -->
-          <div class="glass-card mb-20">
-            <h3 style="margin:0 0 14px">Rankings &amp; Peer Leaderboard</h3>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Rank</th><th>Candidate</th><th>Category</th><th>Score</th><th>%</th><th>Accuracy</th><th>Time</th></tr>
-                </thead>
-                <tbody>${leaderboardRows}</tbody>
-              </table>
+    <div id="result-panel-solutions" class="result-tab-panel hidden">
+      <div class="glass-card" id="result-solutions-card">
+        <div class="section-head" style="margin-bottom:16px">
+          <div>
+            <h3 style="margin:0">Detailed Answers &amp; Solutions</h3>
+            <p class="muted" style="margin:4px 0 0; font-size:0.84rem">Review your answers, official solutions, and peer accuracy per question.</p>
+          </div>
+          <div class="filter-bar print-hidden" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+            ${secFilterHtml}
+            <div class="tab-pills sol-filter-pills" id="sol-filter-pills">
+              <button type="button" class="tab-pill active" data-sol-filter="all" onclick="setSolutionFilter('all')">All (${res.solutions.length})</button>
+              <button type="button" class="tab-pill" data-sol-filter="incorrect" onclick="setSolutionFilter('incorrect')">Incorrect (${s.incorrect_count})</button>
+              <button type="button" class="tab-pill" data-sol-filter="correct" onclick="setSolutionFilter('correct')">Correct (${s.correct_count})</button>
+              <button type="button" class="tab-pill" data-sol-filter="unattempted" onclick="setSolutionFilter('unattempted')">Skipped (${s.unattempted_count})</button>
+              ${flaggedCount > 0 ? `<button type="button" class="tab-pill" data-sol-filter="flagged" onclick="setSolutionFilter('flagged')">Flagged (${flaggedCount})</button>` : ""}
             </div>
-          </div>`
-        : ""
-    }
-
-    <!-- Detailed Solutions -->
-    <div class="glass-card" id="result-solutions-card">
-      <div class="section-head" style="margin-bottom:16px">
-        <div>
-          <h3 style="margin:0">Detailed Question Solutions</h3>
-          <p class="muted" style="margin:4px 0 0; font-size:0.84rem">Review your answers, official solutions, and peer accuracy per question.</p>
+          </div>
         </div>
-        <div class="filter-bar print-hidden" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
-          ${secFilterHtml}
-          <div class="tab-pills sol-filter-pills" id="sol-filter-pills">
-            <button type="button" class="tab-pill active" data-sol-filter="all" onclick="setSolutionFilter('all')">All (${res.solutions.length})</button>
-            <button type="button" class="tab-pill" data-sol-filter="incorrect" onclick="setSolutionFilter('incorrect')">Incorrect (${s.incorrect_count})</button>
-            <button type="button" class="tab-pill" data-sol-filter="correct" onclick="setSolutionFilter('correct')">Correct (${s.correct_count})</button>
-            <button type="button" class="tab-pill" data-sol-filter="unattempted" onclick="setSolutionFilter('unattempted')">Skipped (${s.unattempted_count})</button>
-            ${flaggedCount > 0 ? `<button type="button" class="tab-pill" data-sol-filter="flagged" onclick="setSolutionFilter('flagged')">Flagged (${flaggedCount})</button>` : ""}
+        <div id="solutions-list-container"></div>
+      </div>
+    </div>
+
+    <div id="result-panel-analysis" class="result-tab-panel hidden">
+      <div class="${isPractice ? "" : "form-grid-2 "}mb-20">
+        ${
+          isPractice
+            ? ""
+            : `<div class="glass-card">
+                <h3 style="margin:0 0 14px">Peer Comparison Benchmark</h3>
+                <div class="mb-12">
+                  <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                    <span>Your Score</span><strong class="mono">${pc.your_score} / ${s.max_score}</strong>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill bar-cyan" style="width:${yourPctBar}%"></div></div>
+                </div>
+                <div class="mb-12">
+                  <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                    <span>Cohort Average Score</span><strong class="mono">${pc.avg_score} (Median: ${pc.median_score})</strong>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${avgPctBar}%"></div></div>
+                </div>
+                <div class="mb-12">
+                  <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+                    <span>Topper Score</span><strong class="mono">${pc.topper_score}</strong>
+                  </div>
+                  <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${topPctBar}%"></div></div>
+                </div>
+                <div class="demo-hint">
+                  Accuracy: <strong>You ${pc.your_accuracy}%</strong> vs <strong>Cohort Avg ${pc.avg_accuracy}%</strong><br/>
+                  Completion Time: <strong>You ${formatReadableTime(pc.your_time_seconds)}</strong> vs <strong>Avg ${formatReadableTime(pc.avg_time_seconds)}</strong> vs <strong>Topper ${formatReadableTime(pc.topper_time_seconds)}</strong>
+                </div>
+              </div>`
+        }
+
+        <div class="glass-card">
+          <h3 style="margin:0 0 14px">Time Utilization Breakdown</h3>
+          <div class="mb-12">
+            <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+              <span>Time on Correct Answers</span><strong class="mono">${formatReadableTime(tu.time_on_correct_seconds)} (${pctTCorr}%)</strong>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-emerald" style="width:${pctTCorr}%"></div></div>
+          </div>
+          <div class="mb-12">
+            <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+              <span>Time on Incorrect Answers</span><strong class="mono">${formatReadableTime(tu.time_on_incorrect_seconds)} (${pctTIncorr}%)</strong>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-amber" style="width:${pctTIncorr}%"></div></div>
+          </div>
+          <div class="mb-12">
+            <div style="display:flex; justify-content:space-between; font-size:0.85rem;">
+              <span>Time on Unattempted Questions</span><strong class="mono">${formatReadableTime(tu.time_on_unattempted_seconds)} (${pctTUnatt}%)</strong>
+            </div>
+            <div class="bar-track"><div class="bar-fill bar-indigo" style="width:${pctTUnatt}%"></div></div>
           </div>
         </div>
       </div>
-      <div id="solutions-list-container"></div>
+
+      <div class="glass-card mb-20">
+        <h3 style="margin:0 0 14px">${isPractice ? "Section-Wise Practice Breakdown" : "Section-Wise Score &amp; Time Utilization vs Peers"}</h3>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Section</th>
+                <th>Your Score</th>
+                ${isPractice ? "" : "<th>Peer Avg Score</th>"}
+                <th>Accuracy</th>
+                <th>Breakdown</th>
+                <th>Your Time</th>
+                ${isPractice ? "" : "<th>Peer Avg Time</th>"}
+              </tr>
+            </thead>
+            <tbody>${secComparisonRows}</tbody>
+          </table>
+        </div>
+      </div>
     </div>
   `;
 

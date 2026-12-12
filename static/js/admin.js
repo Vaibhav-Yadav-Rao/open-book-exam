@@ -240,6 +240,16 @@ async function renderAdminExams() {
           ? `<span class="badge badge-slate">ATTEMPTED (PRACTICE)</span>`
           : `<span class="badge badge-amber">UNPUBLISHED</span>`;
       const tCat = ex.target_category || "General";
+      const relMode = ex.result_release_mode || "instant";
+      const relReleased = ex.results_released !== false;
+      const relBadge =
+        relMode === "instant"
+          ? ""
+          : relReleased
+          ? `<span class="badge badge-emerald">Results Released</span>`
+          : relMode === "scheduled" && ex.result_release_at
+          ? `<span class="badge badge-amber">Auto-Release: ${escapeHtml(new Date(ex.result_release_at).toLocaleString())}</span>`
+          : `<span class="badge badge-amber">Results Pending Approval</span>`;
       return `
         <tr>
           <td>
@@ -252,11 +262,16 @@ async function renderAdminExams() {
             <span class="badge badge-slate">${escapeHtml(ex.scope)} • ${escapeHtml(ex.level)}</span>
           </td>
           <td>${timingModeLabel(ex.timing_mode, ex.total_time_seconds)}</td>
-          <td>${statusBadge}</td>
+          <td>${statusBadge} ${relBadge}</td>
           <td class="mono">${ex.attempt_count || 0}</td>
           <td>
             <div style="display:flex; gap:6px; flex-wrap:wrap;">
               <button class="btn btn-outline btn-sm" onclick="openExamBuilder(${ex.id})">Builder / Edit</button>
+              ${
+                !relReleased
+                  ? `<button class="btn btn-success btn-sm" onclick="releaseExamResultsNow(${ex.id})" title="Declare results and notify all submitted students">Release Results</button>`
+                  : ""
+              }
               <button class="btn btn-ghost btn-sm" onclick="cloneExam(${ex.id})" title="Duplicate this exam as Unpublished Draft">Clone</button>
               <button class="btn btn-ghost btn-sm" onclick="downloadExamJson(${ex.id})" title="Download Question Paper as JSON">JSON &darr;</button>
               <button class="btn btn-ghost btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Limits</button>
@@ -310,6 +325,94 @@ async function renderAdminExams() {
       </div>
     </div>
   `;
+}
+
+function _toLocalDatetimeInputVal(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function renderResultReleaseFieldsHtml(prefix, mode = "instant", releaseAt = "", released = true) {
+  const m = mode || "instant";
+  const localVal = _toLocalDatetimeInputVal(releaseAt);
+  return `
+    <div class="glass-card mb-12" style="padding:12px;">
+      <div class="form-grid-2" style="align-items:end;">
+        <div class="form-group" style="margin-bottom:0;">
+          <label>Result &amp; Answer Key Release Policy</label>
+          <select class="input-ctrl w-full" id="${prefix}-rel-mode" onchange="onResultReleaseModeChange('${prefix}')">
+            <option value="instant" ${m === "instant" ? "selected" : ""}>Instant (Show right on submit)</option>
+            <option value="manual" ${m === "manual" ? "selected" : ""}>After Admin Approval (Hold until released)</option>
+            <option value="scheduled" ${m === "scheduled" ? "selected" : ""}>Scheduled Auto-Release (Time / Date)</option>
+          </select>
+        </div>
+        <div style="font-size:0.8rem;" class="muted">
+          ${
+            m === "instant"
+              ? "Students see score, rank &amp; solutions immediately upon submission."
+              : released
+              ? `<span class="badge badge-emerald">Results Declared &amp; Visible</span>`
+              : `<span class="badge badge-amber">Results Currently Held</span> Students see submission confirmation until released.`
+          }
+        </div>
+      </div>
+      <div id="${prefix}-rel-sched-box" class="form-grid-2 mt-12 ${m === "scheduled" ? "" : "hidden"}" style="margin-top:10px;">
+        <div class="form-group" style="margin-bottom:0;">
+          <label>Auto-Release After (Minutes from now, optional)</label>
+          <input type="number" min="1" class="input-ctrl w-full mono" id="${prefix}-rel-delay" placeholder="e.g. 60 (leave blank if using exact date)" />
+        </div>
+        <div class="form-group" style="margin-bottom:0;">
+          <label>Or Exact Release Date &amp; Time</label>
+          <input type="datetime-local" class="input-ctrl w-full" id="${prefix}-rel-at" value="${escapeHtml(localVal)}" />
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function onResultReleaseModeChange(prefix) {
+  const mode = document.getElementById(`${prefix}-rel-mode`)?.value || "instant";
+  document.getElementById(`${prefix}-rel-sched-box`)?.classList.toggle("hidden", mode !== "scheduled");
+}
+
+function readResultReleasePayload(prefix) {
+  const mode = document.getElementById(`${prefix}-rel-mode`)?.value || "instant";
+  const out = { result_release_mode: mode };
+  if (mode === "scheduled") {
+    const delayRaw = document.getElementById(`${prefix}-rel-delay`)?.value?.trim() || "";
+    const dtRaw = document.getElementById(`${prefix}-rel-at`)?.value?.trim() || "";
+    if (delayRaw) {
+      out.result_release_delay_minutes = Math.max(1, Number(delayRaw));
+    } else if (dtRaw) {
+      const parsed = new Date(dtRaw);
+      if (Number.isNaN(parsed.getTime())) {
+        throw new Error("Please enter a valid scheduled release date and time.");
+      }
+      out.result_release_at = parsed.toISOString();
+    } else {
+      throw new Error("Enter either auto-release delay (minutes) or an exact release date/time.");
+    }
+  }
+  return out;
+}
+
+async function releaseExamResultsNow(examId) {
+  const ok = await showConfirmDialog({
+    title: "Release Exam Results Now?",
+    message: "This will unlock scores, rankings, and official answer keys for all submitted students and send them a notification.",
+    confirmText: "Release Results",
+  });
+  if (!ok) return;
+  try {
+    const res = await apiRequest("POST", `/api/admin/exams/${examId}/release-results`, {});
+    showToast(`Results released! ${res.notified_count || 0} student(s) notified.`, "success");
+    await renderAdminExams();
+  } catch (err) {
+    showToast(err.message, "error");
+  }
 }
 
 function openCreateExamModal() {
@@ -389,6 +492,7 @@ function openCreateExamModal() {
           <label><input type="checkbox" id="ce-rand-o" checked /> Randomize Options</label>
         </div>
       </div>
+      ${renderResultReleaseFieldsHtml("ce", "instant", "", true)}
       <button class="btn btn-primary w-full" type="submit">Create Exam &amp; Open Builder</button>
     </form>
   `);
@@ -397,6 +501,7 @@ function openCreateExamModal() {
 async function submitCreateExam(e) {
   e.preventDefault();
   try {
+    const relPayload = readResultReleasePayload("ce");
     const res = await apiRequest("POST", "/api/admin/exams", {
       title: document.getElementById("ce-title").value,
       target_category: document.getElementById("ce-target-cat").value || "General",
@@ -410,6 +515,7 @@ async function submitCreateExam(e) {
       max_attempts: Number(document.getElementById("ce-max-attempts").value ?? 1),
       randomize_questions: document.getElementById("ce-rand-q").checked,
       randomize_options: document.getElementById("ce-rand-o").checked,
+      ...relPayload,
     });
     closeGenericModal();
     AdminState.editingExamId = res.exam.id;
@@ -557,6 +663,11 @@ function renderAdminExamBuilder(ex) {
     <div class="mb-20" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
       <button class="btn btn-ghost btn-sm" onclick="AdminState.editingExamId=null; renderAdminExams();">&larr; Back to All Exams</button>
       <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        ${
+          ex.results_released === false
+            ? `<button class="btn btn-success btn-sm" onclick="releaseExamResultsNow(${ex.id})">Release Results Now</button>`
+            : ""
+        }
         <button class="btn btn-outline btn-sm" onclick="cloneExam(${ex.id})">Clone Exam</button>
         <button class="btn btn-outline btn-sm" onclick="downloadExamJson(${ex.id})">Download JSON</button>
         <button class="btn btn-outline btn-sm" onclick="openAttemptLimitsModal(${ex.id})">Attempt Limits (${ex.max_attempts === 0 ? "∞" : ex.max_attempts})</button>
@@ -635,6 +746,7 @@ function renderAdminExamBuilder(ex) {
             </select>
           </div>
         </div>
+        ${renderResultReleaseFieldsHtml("ue", ex.result_release_mode || "instant", ex.result_release_at || "", ex.results_released !== false)}
         <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-top:4px; font-size:0.86rem;">
           <div style="display:flex; gap:18px;">
             <label><input type="checkbox" id="ue-rand-q" ${ex.randomize_questions ? "checked" : ""} /> Randomize Questions</label>
@@ -652,6 +764,7 @@ function renderAdminExamBuilder(ex) {
 async function submitUpdateExamMeta(e, examId) {
   e.preventDefault();
   try {
+    const relPayload = readResultReleasePayload("ue");
     await apiRequest("PUT", `/api/admin/exams/${examId}`, {
       title: document.getElementById("ue-title").value,
       subject: document.getElementById("ue-subject").value,
@@ -665,6 +778,7 @@ async function submitUpdateExamMeta(e, examId) {
       max_attempts: Number(document.getElementById("ue-max-attempts").value ?? 1),
       randomize_questions: document.getElementById("ue-rand-q").checked,
       randomize_options: document.getElementById("ue-rand-o").checked,
+      ...relPayload,
     });
     showToast("Exam settings updated.", "success");
     await renderAdminExams();
