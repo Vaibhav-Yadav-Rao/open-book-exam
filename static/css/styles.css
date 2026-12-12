@@ -1917,23 +1917,22 @@ body.app-loading-locked select {
 }
 .cert-inner-border {
   position: relative;
-  z-index: 2;
   border: 2px solid #b45309;
   padding: 20px 22px;
 }
 .cert-watermark {
   position: absolute;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%) rotate(-24deg);
-  font-size: 1.55rem;
-  font-weight: 900;
-  letter-spacing: 0.16em;
-  color: rgba(30, 58, 138, 0.065);
-  white-space: nowrap;
+  inset: 0;
+  width: 100%;
+  height: 100%;
   pointer-events: none;
-  z-index: 1;
   user-select: none;
+  overflow: hidden;
+}
+.cert-watermark-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
 }
 .cert-header {
   text-align: center;
@@ -1978,7 +1977,7 @@ body.app-loading-locked select {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
   gap: 10px 18px;
-  background: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.56);
   border: 1px solid rgba(30, 58, 138, 0.18);
   border-radius: 6px;
   padding: 14px 16px;
@@ -2037,8 +2036,21 @@ body.app-loading-locked select {
 }
 .cert-sign-box {
   text-align: center;
-  min-width: 170px;
+  min-width: 190px;
   font-family: var(--font-sans);
+}
+.cert-sign-img {
+  display: block;
+  width: 142px;
+  max-width: 100%;
+  max-height: 58px;
+  height: auto;
+  margin: 0 auto -6px;
+  object-fit: contain;
+  background: transparent;
+  mix-blend-mode: multiply;
+  filter: contrast(1.12);
+  pointer-events: none;
 }
 .cert-sign-line {
   border-top: 1.5px solid #0f172a;

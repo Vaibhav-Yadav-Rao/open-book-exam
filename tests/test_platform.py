@@ -1918,11 +1918,15 @@ ANSWER: A
         finally:
             conn.close()
 
-        # 5. UI markers for collapsible previous attempts, Generate Certificate + offline QR, watermark, seal
+        # 5. UI markers for collapsible previous attempts, Generate Certificate + offline QR, tiled watermark, seal & transparent OSign.png signature
+        st_sig, _, hdr_sig = invoke_handler("GET", "/OSign.png")
+        self.assertEqual(st_sig, 200)
+        self.assertIn("image/png", hdr_sig.lower())
+
         for asset_path, markers in [
             ("/index.html", ["stu-prev-attempted-wrap", "print-certificate-sheet", "Test ID (e.g. OBE-1001)"]),
-            ("/js/student.js", ["togglePrevAttemptedLiveTests", "btn-generate-certificate", "Generate Certificate", "_encodeQrSvg", "buildCertificateMarkup", "cert-watermark", "cert-seal-wrap"]),
-            ("/css/styles.css", [".print-cert-root", ".cert-frame", ".cert-watermark", "@media print"]),
+            ("/js/student.js", ["togglePrevAttemptedLiveTests", "btn-generate-certificate", "Generate Certificate", "_encodeQrSvg", "buildCertificateMarkup", "cert-watermark", "cert-seal-wrap", "/OSign.png", "cert-sign-img", 'patternTransform="rotate(-28)"']),
+            ("/css/styles.css", [".print-cert-root", ".cert-frame", ".cert-watermark", ".cert-watermark-svg", ".cert-sign-img", "mix-blend-mode: multiply", "@media print"]),
         ]:
             st_a, body_a, _ = invoke_handler("GET", asset_path)
             self.assertEqual(st_a, 200)

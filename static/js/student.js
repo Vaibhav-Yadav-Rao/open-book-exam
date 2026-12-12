@@ -2784,10 +2784,21 @@ function buildCertificateMarkup(res) {
     duration: formatReadableTime(s.total_time_spent_seconds || 0),
   });
   const qrSvg = _encodeQrSvg(qrPayload, 136);
+  const wmPatternId = `cert-wm-${Math.random().toString(36).slice(2, 8)}`;
 
   return `
     <div class="cert-frame">
-      <div class="cert-watermark" aria-hidden="true">OPEN BOOK EXAM &bull; OFFICIAL VERIFIED TRANSCRIPT</div>
+      <div class="cert-watermark" aria-hidden="true">
+        <svg class="cert-watermark-svg" xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
+          <defs>
+            <pattern id="${wmPatternId}" width="210" height="110" patternUnits="userSpaceOnUse" patternTransform="rotate(-28)">
+              <text x="105" y="42" text-anchor="middle" font-family="Georgia, serif" font-size="13" font-weight="800" letter-spacing="2.2" fill="#1e3a8a" fill-opacity="0.085">OPEN BOOK EXAM</text>
+              <text x="105" y="60" text-anchor="middle" font-family="Inter, Arial, sans-serif" font-size="8.5" font-weight="700" letter-spacing="1.6" fill="#92400e" fill-opacity="0.08">OFFICIAL VERIFIED TRANSCRIPT</text>
+            </pattern>
+          </defs>
+          <rect width="100%" height="100%" fill="url(#${wmPatternId})" />
+        </svg>
+      </div>
       <div class="cert-inner-border">
         <div class="cert-header">
           <div class="cert-org">OPEN BOOK EXAM</div>
@@ -2854,6 +2865,7 @@ function buildCertificateMarkup(res) {
           </div>
 
           <div class="cert-sign-box">
+            <img src="/OSign.png?v=2" alt="Controller of Examinations Signature" class="cert-sign-img" />
             <div class="cert-sign-line"></div>
             <div class="cert-sign-title">Controller of Examinations</div>
             <div class="cert-sign-sub">Open Book Exam Directorate</div>
