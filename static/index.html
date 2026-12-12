@@ -10,7 +10,7 @@
   <link rel="shortcut icon" href="/favicon.ico" />
   <link rel="apple-touch-icon" href="/favicon.png" />
   <link rel="manifest" href="/manifest.json" />
-  <link rel="stylesheet" href="/css/styles.css?v=7" />
+  <link rel="stylesheet" href="/css/styles.css?v=8" />
 </head>
 <body>
   <div class="top-loading-bar" id="top-loading-bar" aria-hidden="true"></div>
@@ -205,7 +205,7 @@
             <h2>Available Tests &amp; Assessments</h2>
           </div>
           <div class="filter-bar" id="home-filter-bar">
-            <input type="text" id="home-search" class="input-ctrl" placeholder="Search exams or subjects..." />
+            <input type="text" id="home-search" class="input-ctrl" placeholder="Search by name, Test ID (e.g. OBE-1001), or subject..." />
             <select id="home-filter-subject" class="input-ctrl">
               <option value="">All Subjects</option>
             </select>
@@ -246,7 +246,7 @@
 
       <div id="stu-tab-catalog">
         <div class="filter-bar mb-20">
-          <input type="text" id="stu-search" class="input-ctrl" placeholder="Search quizzes or category..." />
+          <input type="text" id="stu-search" class="input-ctrl" placeholder="Search by test name, Test ID (e.g. OBE-1001), or category..." />
           <select id="stu-filter-subject" class="input-ctrl"><option value="">All Subjects</option></select>
           <select id="stu-filter-scope" class="input-ctrl">
             <option value="">All Scopes</option>
@@ -262,6 +262,7 @@
         </div>
         <div id="stu-catalog-banner" class="demo-hint mb-12 hidden" style="margin-top:0"></div>
         <div class="exam-grid" id="stu-exam-list"></div>
+        <div id="stu-prev-attempted-wrap" class="hidden" style="margin-top:24px;"></div>
       </div>
 
       <div id="stu-tab-history" class="hidden">
@@ -397,9 +398,12 @@
   <!-- Toast Notifications -->
   <div class="toast-container" id="toast-container"></div>
 
-  <script src="/js/api.js?v=7"></script>
-  <script src="/js/student.js?v=7"></script>
-  <script src="/js/admin.js?v=7"></script>
-  <script src="/js/app.js?v=7"></script>
+  <!-- Dedicated Print-Only Official Certificate Sheet -->
+  <div id="print-certificate-sheet" class="print-cert-root" aria-hidden="true"></div>
+
+  <script src="/js/api.js?v=8"></script>
+  <script src="/js/student.js?v=8"></script>
+  <script src="/js/admin.js?v=8"></script>
+  <script src="/js/app.js?v=8"></script>
 </body>
 </html>

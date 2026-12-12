@@ -64,7 +64,10 @@ def init_db(db_path: str | None = None) -> None:
                 has_notif = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='notifications'"
                 ).fetchone()
-                if has_revoked and has_notif:
+                has_cnt = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='user_exam_attempt_counters'"
+                ).fetchone()
+                if has_revoked and has_notif and has_cnt:
                     q_cols = {r[1] for r in conn.execute("PRAGMA table_info(questions)").fetchall()}
                     sec_cols = {r[1] for r in conn.execute("PRAGMA table_info(sections)").fetchall()}
                     att_cols = {r[1] for r in conn.execute("PRAGMA table_info(attempts)").fetchall()}
@@ -77,6 +80,7 @@ def init_db(db_path: str | None = None) -> None:
                         and "current_question_index" in att_cols
                         and "result_release_mode" in ex_cols
                         and "results_released" in ex_cols
+                        and "exam_code" in ex_cols
                     ):
                         ex_cnt = conn.execute("SELECT COUNT(*) FROM exams").fetchone()[0]
                         adm_cnt = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'admin'").fetchone()[0]
@@ -118,6 +122,7 @@ def init_db(db_path: str | None = None) -> None:
 
             CREATE TABLE IF NOT EXISTS exams (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                exam_code TEXT,
                 title TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 subject TEXT NOT NULL,
@@ -217,6 +222,13 @@ def init_db(db_path: str | None = None) -> None:
                 UNIQUE(exam_id, user_id)
             );
 
+            CREATE TABLE IF NOT EXISTS user_exam_attempt_counters (
+                exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                deleted_attempts_count INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (exam_id, user_id)
+            );
+
             CREATE TABLE IF NOT EXISTS attempt_answers (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 attempt_id INTEGER NOT NULL REFERENCES attempts(id) ON DELETE CASCADE,
@@ -278,6 +290,27 @@ def _apply_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE exams ADD COLUMN result_release_at TEXT NOT NULL DEFAULT ''")
     if "results_released" not in exam_cols:
         conn.execute("ALTER TABLE exams ADD COLUMN results_released INTEGER NOT NULL DEFAULT 1")
+    if "exam_code" not in exam_cols:
+        conn.execute("ALTER TABLE exams ADD COLUMN exam_code TEXT")
+
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS user_exam_attempt_counters (
+            exam_id INTEGER NOT NULL REFERENCES exams(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            deleted_attempts_count INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (exam_id, user_id)
+        )
+        """
+    )
+
+    missing_codes = conn.execute(
+        "SELECT id FROM exams WHERE exam_code IS NULL OR TRIM(exam_code) = ''"
+    ).fetchall()
+    for mc in missing_codes:
+        eid_val = int(mc["id"])
+        conn.execute("UPDATE exams SET exam_code = ? WHERE id = ?", (f"OBE-{1000 + eid_val}", eid_val))
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_exams_exam_code ON exams(exam_code)")
 
     conn.execute(
         """
@@ -762,7 +795,9 @@ def _insert_exam(conn, *, title, description, subject, scope, level, timing_mode
         """,
         (title, description, subject, scope, level, timing_mode, total_time_seconds, status, target_category, created_by, now, now),
     )
-    return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    conn.execute("UPDATE exams SET exam_code = ? WHERE id = ? AND (exam_code IS NULL OR TRIM(exam_code) = '')", (f"OBE-{1000 + int(eid)}", eid))
+    return eid
 
 
 def _insert_section(conn, exam_id, title, description, question_type, order_index, time_limit_seconds, marks_per_question, negative_marks) -> int:

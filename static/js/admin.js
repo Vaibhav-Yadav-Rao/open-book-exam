@@ -253,7 +253,10 @@ async function renderAdminExams() {
       return `
         <tr>
           <td>
-            <strong>${escapeHtml(ex.title)}</strong>
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:3px;">
+              <strong>${escapeHtml(ex.title)}</strong>
+              <span class="badge badge-slate mono">ID: ${escapeHtml(ex.exam_code || `OBE-${1000 + ex.id}`)}</span>
+            </div>
             <div class="muted" style="font-size:0.78rem">${ex.section_count} Sections • ${ex.total_questions} Questions • ${ex.total_marks} Marks • Limit: ${ex.max_attempts === 0 ? "Unlimited" : `${ex.max_attempts} attempt(s)`}</div>
           </td>
           <td>
@@ -419,10 +422,14 @@ function openCreateExamModal() {
   openGenericModal(`
     <h3 style="margin-top:0">Create New Assessment</h3>
     <form onsubmit="submitCreateExam(event)">
-      <div class="form-grid-2">
+      <div class="form-grid-3">
         <div class="form-group">
           <label>Exam Title</label>
           <input class="input-ctrl w-full" id="ce-title" required placeholder="e.g. Data Structures Mid-Term" />
+        </div>
+        <div class="form-group">
+          <label>Unique Test ID (Optional)</label>
+          <input class="input-ctrl w-full mono" id="ce-exam-code" placeholder="Auto (e.g. OBE-1001)" maxlength="32" />
         </div>
         <div class="form-group">
           <label>Target Student Category (Allowed Live Group)</label>
@@ -502,8 +509,10 @@ async function submitCreateExam(e) {
   e.preventDefault();
   try {
     const relPayload = readResultReleasePayload("ce");
+    const customCode = (document.getElementById("ce-exam-code")?.value || "").trim();
     const res = await apiRequest("POST", "/api/admin/exams", {
       title: document.getElementById("ce-title").value,
+      ...(customCode ? { exam_code: customCode } : {}),
       target_category: document.getElementById("ce-target-cat").value || "General",
       description: document.getElementById("ce-desc").value,
       subject: document.getElementById("ce-subject").value,
@@ -554,8 +563,11 @@ async function deleteExam(examId) {
   try {
     await apiRequest("DELETE", `/api/admin/exams/${examId}`);
     if (AdminState.editingExamId === examId) AdminState.editingExamId = null;
-    showToast("Exam deleted.", "success");
+    if (AdminState.analyticsExamId === examId) AdminState.analyticsExamId = null;
+    showToast("Exam deleted permanently from all views & records.", "success");
     await renderAdminExams();
+    if (typeof refreshAdminBadges === "function") refreshAdminBadges();
+    if (typeof refreshNotifications === "function") refreshNotifications();
   } catch (err) {
     showToast(err.message, "error");
   }
@@ -690,17 +702,21 @@ function renderAdminExamBuilder(ex) {
             <input class="input-ctrl w-full" id="ue-title" value="${escapeHtml(ex.title)}" required />
           </div>
           <div class="form-group">
+            <label>Unique Test ID</label>
+            <input class="input-ctrl w-full mono" id="ue-exam-code" value="${escapeHtml(ex.exam_code || `OBE-${1000 + ex.id}`)}" required maxlength="32" />
+          </div>
+          <div class="form-group">
             <label>Subject</label>
             <select class="input-ctrl w-full" id="ue-subject" required>
               ${buildSubjectOptionsHtml(ex.subject, false)}
             </select>
           </div>
-          <div class="form-group">
-            <label>Target Student Category (Allowed Live Group)</label>
-            <select class="input-ctrl w-full" id="ue-target-cat">
-              ${buildSubjectOptionsHtml(ex.target_category || "General", true)}
-            </select>
-          </div>
+        </div>
+        <div class="form-group">
+          <label>Target Student Category (Allowed Live Group)</label>
+          <select class="input-ctrl w-full" id="ue-target-cat">
+            ${buildSubjectOptionsHtml(ex.target_category || "General", true)}
+          </select>
         </div>
         <div class="form-group">
           <label>Description</label>
@@ -765,8 +781,10 @@ async function submitUpdateExamMeta(e, examId) {
   e.preventDefault();
   try {
     const relPayload = readResultReleasePayload("ue");
+    const customCode = (document.getElementById("ue-exam-code")?.value || "").trim();
     await apiRequest("PUT", `/api/admin/exams/${examId}`, {
       title: document.getElementById("ue-title").value,
+      ...(customCode ? { exam_code: customCode } : {}),
       subject: document.getElementById("ue-subject").value,
       target_category: document.getElementById("ue-target-cat").value || "General",
       description: document.getElementById("ue-desc").value,

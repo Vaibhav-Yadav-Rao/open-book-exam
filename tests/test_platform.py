@@ -1715,7 +1715,214 @@ ANSWER: A
             ("/js/app.js", ["NotifState", "toggleNotificationsPopover", "flushPendingSubmissionsQueue"]),
             ("/js/student.js", ["syncOfflineFreezeToServer", "showPendingSubmitOverlay", "result-panel-overview", "result-panel-solutions", "result-panel-analysis", "switchResultTab"]),
             ("/js/admin.js", ["releaseExamResultsNow", "result_release_mode", "onResultReleaseModeChange"]),
-            ("/css/styles.css", [".nav-notif-btn", ".notif-popover", ".result-tab-panel"]),
+            ("/css/styles.css", [".nav-notif-btn", ".notif-popover", ".notif-badge"]),
+        ]:
+            st_a, body_a, _ = invoke_handler("GET", asset_path)
+            self.assertEqual(st_a, 200)
+            for mk in markers:
+                self.assertIn(mk, body_a, f"{mk} missing in {asset_path}")
+
+    def test_17_exam_code_unpublished_prune_certificate_and_delete(self):
+        st_adm, adm = self.api("POST", "/api/auth/admin-login", {"email": "testadmin@example.com", "password": "TestAdminPass!1"})
+        self.assertEqual(st_adm, 200)
+        adm_tok = adm["token"]
+
+        st_gm, gm = self.api(
+            "POST",
+            "/api/auth/gmail-signup",
+            {"username": "CertPruneStu", "gmail": "cert_prune@gmail.com", "password": "Password123!"},
+        )
+        self.assertEqual(st_gm, 201)
+        stu_tok = gm["token"]
+        stu_uid = gm["user"]["id"]
+
+        # 1. Create exam with custom unique Test ID & manual release & max_attempts = 2
+        st_ex, ex_res = self.api(
+            "POST",
+            "/api/admin/exams",
+            {
+                "title": "Unique Code & Prune Test",
+                "exam_code": "PHY-2026-X",
+                "subject": "Physics",
+                "total_time_seconds": 600,
+                "status": "live",
+                "max_attempts": 2,
+                "result_release_mode": "manual",
+                "sections": [
+                    {
+                        "title": "Part A",
+                        "question_type": "single_choice",
+                        "marks_per_question": 4,
+                        "negative_marks": 1,
+                    }
+                ],
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_ex, 201)
+        eid = ex_res["exam"]["id"]
+        sid = ex_res["exam"]["sections"][0]["id"]
+        self.assertEqual(ex_res["exam"]["exam_code"], "PHY-2026-X")
+
+        # Duplicate exam_code rejected cleanly
+        st_dup, _ = self.api(
+            "POST",
+            "/api/admin/exams",
+            {"title": "Dup Code Exam", "exam_code": "phy-2026-x", "subject": "Math"},
+            token=adm_tok,
+        )
+        self.assertIn(st_dup, (400, 409))
+
+        st_q, q_res = self.api(
+            "POST",
+            f"/api/admin/sections/{sid}/questions",
+            {
+                "prompt": "Speed of light?",
+                "options": [
+                    {"key": "A", "text": "3e8 m/s"},
+                    {"key": "B", "text": "3e6 m/s"},
+                ],
+                "correct_answer": "A",
+            },
+            token=adm_tok,
+        )
+        self.assertEqual(st_q, 201)
+        qid = str(q_res["exam"]["sections"][0]["questions"][0]["id"])
+
+        # Searchable by Unique Test ID (exam_code) AND numeric ID
+        st_srch, srch = self.api("GET", "/api/public/exams?search=PHY-2026-X", token=stu_tok)
+        self.assertEqual(st_srch, 200)
+        self.assertEqual([e["id"] for e in srch["exams"]], [eid])
+        st_srch2, srch2 = self.api("GET", f"/api/public/exams?search={eid}", token=stu_tok)
+        self.assertEqual(st_srch2, 200)
+        self.assertIn(eid, [e["id"] for e in srch2["exams"]])
+
+        # 2. Multi-attempt pruning: submit attempt 1 (wrong), start attempt 2 (attempt 1 still exists), submit attempt 2 (correct) -> attempt 1 auto-deleted, used_attempts == 2/2!
+        st_s1, s1 = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_s1, 200)
+        att1_id = s1["attempt_id"]
+        st_sub1, _ = self.api("POST", f"/api/attempts/{att1_id}/submit", {"answers": {qid: "B"}}, token=stu_tok)
+        self.assertEqual(st_sub1, 200)
+
+        st_s2, s2 = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_s2, 200)
+        att2_id = s2["attempt_id"]
+
+        # While attempt 2 is in_progress, attempt 1 still exists
+        conn = database.get_connection(self.db_path)
+        try:
+            cnt_mid = conn.execute("SELECT COUNT(*) FROM attempts WHERE exam_id = ? AND user_id = ?", (eid, stu_uid)).fetchone()[0]
+            self.assertEqual(cnt_mid, 2)
+        finally:
+            conn.close()
+
+        st_sub2, _ = self.api("POST", f"/api/attempts/{att2_id}/submit", {"answers": {qid: "A"}}, token=stu_tok)
+        self.assertEqual(st_sub2, 200)
+
+        # Now only attempt 2 remains in DB, attempt 1 & its answers are gone, yet used_attempts == 2 (limit blocked!)
+        conn = database.get_connection(self.db_path)
+        try:
+            att_rows = conn.execute("SELECT id, total_score FROM attempts WHERE exam_id = ? AND user_id = ?", (eid, stu_uid)).fetchall()
+            self.assertEqual([(r["id"], r["total_score"]) for r in att_rows], [(att2_id, 4.0)])
+            old_ans = conn.execute("SELECT COUNT(*) FROM attempt_answers WHERE attempt_id = ?", (att1_id,)).fetchone()[0]
+            self.assertEqual(old_ans, 0)
+        finally:
+            conn.close()
+
+        st_s3, err3 = self.api("POST", f"/api/exams/{eid}/start", {"force_new": True}, token=stu_tok)
+        self.assertEqual(st_s3, 403)
+        self.assertIn("Attempt limit reached (2/2)", err3["error"])
+
+        # 3. Unpublish hides attempt & notifications while preserving data and result_release policy; re-publishing restores exact state!
+        st_unpub, unpub_res = self.api("PUT", f"/api/admin/exams/{eid}", {"status": "draft"}, token=adm_tok)
+        self.assertEqual(st_unpub, 200)
+        self.assertEqual(unpub_res["exam"]["status"], "draft")
+        self.assertEqual(unpub_res["exam"]["result_release_mode"], "manual")
+        self.assertFalse(unpub_res["exam"]["results_released"])
+
+        st_pub_hid, pub_hid = self.api("GET", "/api/public/exams", token=stu_tok)
+        self.assertEqual(st_pub_hid, 200)
+        self.assertNotIn(eid, [e["id"] for e in pub_hid["exams"]])
+
+        st_hist_hid, hist_hid = self.api("GET", "/api/student/attempts", token=stu_tok)
+        self.assertEqual(st_hist_hid, 200)
+        self.assertNotIn(eid, [h["exam_id"] for h in hist_hid["attempts"]])
+
+        st_res_hid, _ = self.api("GET", f"/api/attempts/{att2_id}/result", token=stu_tok)
+        self.assertEqual(st_res_hid, 403)
+
+        # Re-publish -> attempt data & pending-release status restored cleanly!
+        st_repub, repub_res = self.api("PUT", f"/api/admin/exams/{eid}", {"status": "live"}, token=adm_tok)
+        self.assertEqual(st_repub, 200)
+        self.assertEqual(repub_res["exam"]["result_release_mode"], "manual")
+        self.assertFalse(repub_res["exam"]["results_released"])
+
+        st_hist_rest, hist_rest = self.api("GET", "/api/student/attempts", token=stu_tok)
+        self.assertEqual(st_hist_rest, 200)
+        restored = [h for h in hist_rest["attempts"] if h["id"] == att2_id]
+        self.assertEqual(len(restored), 1)
+        self.assertFalse(restored[0]["results_released"])
+
+        # Release results -> student gets certificate_id & exam_code on result payload; unpublishing hides notifications, republishing restores them!
+        st_rel, _ = self.api("POST", f"/api/admin/exams/{eid}/release-results", {}, token=adm_tok)
+        self.assertEqual(st_rel, 200)
+
+        st_n_vis, n_vis = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n_vis, 200)
+        self.assertIn(eid, [n["exam_id"] for n in n_vis["notifications"]])
+
+        self.api("PUT", f"/api/admin/exams/{eid}", {"status": "draft"}, token=adm_tok)
+        st_n_hid, n_hid = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n_hid, 200)
+        self.assertNotIn(eid, [n["exam_id"] for n in n_hid["notifications"]])
+
+        self.api("PUT", f"/api/admin/exams/{eid}", {"status": "live"}, token=adm_tok)
+        st_r_cert, r_cert = self.api("GET", f"/api/attempts/{att2_id}/result", token=stu_tok)
+        self.assertEqual(st_r_cert, 200)
+        self.assertTrue(r_cert["results_released"])
+        self.assertEqual(r_cert["exam_code"], "PHY-2026-X")
+        self.assertTrue(str(r_cert.get("certificate_id") or "").startswith("OBC-"))
+        self.assertEqual(r_cert["user"]["email"], "cert_prune@gmail.com")
+        self.assertEqual(r_cert["summary"]["total_score"], 4.0)
+        self.assertEqual(len(r_cert["solutions"]), 1)
+
+        # 4. Delete exam -> removed completely from everywhere (admin, student attempts, notifications, counters, sections, questions)
+        st_del, _ = self.api("DELETE", f"/api/admin/exams/{eid}", token=adm_tok)
+        self.assertEqual(st_del, 200)
+
+        st_adm_ex, adm_ex = self.api("GET", "/api/admin/exams", token=adm_tok)
+        self.assertEqual(st_adm_ex, 200)
+        self.assertNotIn(eid, [e["id"] for e in adm_ex["exams"]])
+
+        st_hist_del, hist_del = self.api("GET", "/api/student/attempts", token=stu_tok)
+        self.assertEqual(st_hist_del, 200)
+        self.assertNotIn(eid, [h["exam_id"] for h in hist_del["attempts"]])
+
+        st_n_del, n_del = self.api("GET", "/api/notifications", token=stu_tok)
+        self.assertEqual(st_n_del, 200)
+        self.assertNotIn(eid, [n["exam_id"] for n in n_del["notifications"]])
+
+        conn = database.get_connection(self.db_path)
+        try:
+            for tbl, col in [
+                ("exams", "id"),
+                ("sections", "exam_id"),
+                ("questions", "exam_id"),
+                ("attempts", "exam_id"),
+                ("notifications", "exam_id"),
+                ("exam_user_attempt_limits", "exam_id"),
+                ("user_exam_attempt_counters", "exam_id"),
+            ]:
+                cnt = conn.execute(f"SELECT COUNT(*) FROM {tbl} WHERE {col} = ?", (eid,)).fetchone()[0]
+                self.assertEqual(cnt, 0, f"Orphan rows remaining in {tbl} for deleted exam {eid}")
+        finally:
+            conn.close()
+
+        # 5. UI markers for collapsible previous attempts, Generate Certificate + offline QR, watermark, seal
+        for asset_path, markers in [
+            ("/index.html", ["stu-prev-attempted-wrap", "print-certificate-sheet", "Test ID (e.g. OBE-1001)"]),
+            ("/js/student.js", ["togglePrevAttemptedLiveTests", "btn-generate-certificate", "Generate Certificate", "_encodeQrSvg", "buildCertificateMarkup", "cert-watermark", "cert-seal-wrap"]),
+            ("/css/styles.css", [".print-cert-root", ".cert-frame", ".cert-watermark", "@media print"]),
         ]:
             st_a, body_a, _ = invoke_handler("GET", asset_path)
             self.assertEqual(st_a, 200)

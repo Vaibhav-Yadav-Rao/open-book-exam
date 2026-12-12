@@ -1,11 +1,23 @@
 """Exam randomization, grading, rankings, time utilization, and peer comparison engine."""
 
+import hashlib
 import json
 import random
 from datetime import datetime, timedelta, timezone
 from statistics import median
 
 from auth import utc_now_iso
+
+
+def _build_certificate_id(attempt_row) -> str:
+    """Return a deterministic, unique official Certificate ID for a submitted attempt."""
+    aid = int(attempt_row["id"])
+    eid = int(attempt_row["exam_id"])
+    uid = int(attempt_row["user_id"])
+    sub_at = str(attempt_row["submitted_at"] or attempt_row["started_at"] or "")
+    year = sub_at[:4] if len(sub_at) >= 4 and sub_at[:4].isdigit() else "2026"
+    digest = hashlib.sha256(f"OBC|{aid}|{eid}|{uid}|{sub_at}".encode("utf-8")).hexdigest()[:6].upper()
+    return f"OBC-{year}-{eid:03d}-{aid:04d}-{digest}"
 
 
 def is_exam_results_released(exam_row_or_dict, now_dt: datetime | None = None) -> bool:
@@ -71,10 +83,10 @@ def release_exam_results(conn, exam_id: int) -> int:
 
 
 def sync_scheduled_result_releases(conn) -> int:
-    """Auto-release any scheduled exams whose release timestamp has passed."""
+    """Auto-release any scheduled published exams whose release timestamp has passed."""
     try:
         pending_rows = conn.execute(
-            "SELECT id, result_release_mode, result_release_at, results_released FROM exams WHERE result_release_mode = 'scheduled' AND results_released = 0 AND result_release_at != ''"
+            "SELECT id, result_release_mode, result_release_at, results_released FROM exams WHERE status != 'draft' AND result_release_mode = 'scheduled' AND results_released = 0 AND result_release_at != ''"
         ).fetchall()
     except Exception:
         return 0
@@ -93,10 +105,11 @@ def get_user_notifications(conn, user_id: int, limit: int = 20) -> dict:
     sync_scheduled_result_releases(conn)
     rows = conn.execute(
         """
-        SELECT id, exam_id, attempt_id, title, message, is_read, created_at
-        FROM notifications
-        WHERE user_id = ?
-        ORDER BY id DESC
+        SELECT n.id, n.exam_id, n.attempt_id, n.title, n.message, n.is_read, n.created_at
+        FROM notifications n
+        LEFT JOIN exams e ON e.id = n.exam_id
+        WHERE n.user_id = ? AND (n.exam_id IS NULL OR e.status != 'draft')
+        ORDER BY n.id DESC
         LIMIT ?
         """,
         (user_id, limit),
@@ -114,7 +127,12 @@ def get_user_notifications(conn, user_id: int, limit: int = 20) -> dict:
         for r in rows
     ]
     unread_cnt = conn.execute(
-        "SELECT COUNT(*) FROM notifications WHERE user_id = ? AND is_read = 0",
+        """
+        SELECT COUNT(*)
+        FROM notifications n
+        LEFT JOIN exams e ON e.id = n.exam_id
+        WHERE n.user_id = ? AND n.is_read = 0 AND (n.exam_id IS NULL OR e.status != 'draft')
+        """,
         (user_id,),
     ).fetchone()[0]
     return {"notifications": items, "unread_count": int(unread_cnt or 0)}
@@ -241,8 +259,11 @@ def _assemble_exam_dict(
     rel_at = (exam_row["result_release_at"] or "") if "result_release_at" in ex_keys else ""
     rel_ok = is_exam_results_released(exam_row)
 
+    exam_code = (exam_row["exam_code"] or f"OBE-{1000 + exam_row['id']}") if "exam_code" in ex_keys else f"OBE-{1000 + exam_row['id']}"
+
     out = {
         "id": exam_row["id"],
+        "exam_code": exam_code,
         "title": exam_row["title"],
         "description": exam_row["description"] or "",
         "subject": exam_row["subject"],
@@ -406,10 +427,16 @@ def get_user_attempt_status(conn, exam_id: int, user_id: int) -> dict:
     has_override = ov_row is not None
     effective_limit = int(ov_row["max_attempts"]) if ov_row else default_limit
 
-    used = conn.execute(
+    active_used = conn.execute(
         "SELECT COUNT(*) FROM attempts WHERE exam_id = ? AND user_id = ? AND status = 'submitted'",
         (exam_id, user_id),
     ).fetchone()[0]
+    cnt_row = conn.execute(
+        "SELECT deleted_attempts_count FROM user_exam_attempt_counters WHERE exam_id = ? AND user_id = ?",
+        (exam_id, user_id),
+    ).fetchone()
+    deleted_used = int(cnt_row["deleted_attempts_count"] or 0) if cnt_row else 0
+    used = int(active_used or 0) + deleted_used
     in_progress = conn.execute(
         "SELECT id FROM attempts WHERE exam_id = ? AND user_id = ? AND status = 'in_progress' ORDER BY id DESC LIMIT 1",
         (exam_id, user_id),
@@ -1379,6 +1406,7 @@ def build_pending_result_payload(conn, exam: dict, attempt_row) -> dict:
     return {
         "attempt_id": attempt_row["id"],
         "exam_id": exam["id"],
+        "exam_code": exam.get("exam_code", f"OBE-{1000 + exam['id']}"),
         "exam_title": exam["title"],
         "exam_subject": exam["subject"],
         "exam_scope": exam["scope"],
@@ -1472,6 +1500,32 @@ def submit_attempt(
             "UPDATE attempts SET auto_submitted_reason = ? WHERE id = ?",
             (str(auto_submitted_reason).strip(), attempt_id),
         )
+
+    # For multi-attempt exams (limit > 1 or unlimited 0), prune superseded submitted attempts on new submission
+    att_stat = get_user_attempt_status(conn, exam["id"], user_id)
+    if att_stat["max_attempts"] == 0 or att_stat["max_attempts"] > 1:
+        old_rows = conn.execute(
+            "SELECT id FROM attempts WHERE exam_id = ? AND user_id = ? AND status = 'submitted' AND id != ?",
+            (exam["id"], user_id, attempt_id),
+        ).fetchall()
+        if old_rows:
+            old_ids = [int(r["id"]) for r in old_rows]
+            placeholders = ",".join("?" for _ in old_ids)
+            conn.execute(
+                """
+                INSERT INTO user_exam_attempt_counters (exam_id, user_id, deleted_attempts_count)
+                VALUES (?, ?, ?)
+                ON CONFLICT(exam_id, user_id) DO UPDATE SET deleted_attempts_count = deleted_attempts_count + excluded.deleted_attempts_count
+                """,
+                (exam["id"], user_id, len(old_ids)),
+            )
+            conn.execute(
+                f"UPDATE notifications SET attempt_id = ? WHERE exam_id = ? AND user_id = ? AND attempt_id IN ({placeholders})",
+                [attempt_id, exam["id"], user_id, *old_ids],
+            )
+            conn.execute(f"DELETE FROM attempt_answers WHERE attempt_id IN ({placeholders})", old_ids)
+            conn.execute(f"DELETE FROM attempts WHERE id IN ({placeholders})", old_ids)
+
     conn.commit()
     if not return_analytics_if_pending and not exam.get("results_released", True):
         fresh = conn.execute("SELECT * FROM attempts WHERE id = ?", (attempt_id,)).fetchone()
@@ -1528,7 +1582,7 @@ def get_exam_leaderboard(conn, exam_id: int) -> list[dict]:
 def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
     attempt = conn.execute(
         """
-        SELECT a.*, u.username, u.role, u.student_id, u.class_name, u.section_name, u.campus_type
+        SELECT a.*, u.username, u.role, u.student_id, u.email, u.class_name, u.section_name, u.campus_type
         FROM attempts a
         JOIN users u ON u.id = a.user_id
         WHERE a.id = ?
@@ -1731,7 +1785,9 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
 
     return {
         "attempt_id": attempt["id"],
+        "certificate_id": _build_certificate_id(attempt),
         "exam_id": attempt["exam_id"],
+        "exam_code": exam.get("exam_code", f"OBE-{1000 + exam['id']}"),
         "exam_title": exam["title"],
         "exam_subject": exam["subject"],
         "exam_scope": exam["scope"],
@@ -1749,6 +1805,7 @@ def get_attempt_analytics(conn, attempt_id: int) -> dict | None:
             "username": attempt["username"],
             "role": attempt["role"],
             "student_id": attempt["student_id"],
+            "email": attempt["email"] if "email" in attempt.keys() else "",
             "class_name": attempt["class_name"] or "",
             "section_name": attempt["section_name"] or "",
             "campus_type": attempt["campus_type"] or "Outside",

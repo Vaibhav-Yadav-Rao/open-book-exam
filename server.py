@@ -84,6 +84,29 @@ mimetypes.add_type("application/manifest+json", ".json")
 MAX_JSON_BODY_BYTES = 2 * 1024 * 1024  # 2 MB hard cap against memory DoS
 
 
+def _assign_exam_code(conn, eid: int, custom_code: str | None = None, existing_code: str | None = None) -> str:
+    """Assign and persist a unique uppercase Test ID (e.g. OBE-1001) on an exam row."""
+    raw = str(custom_code or "").strip().upper()
+    if raw:
+        raw = re.sub(r"\s+", "-", raw)[:32]
+        conflict = conn.execute(
+            "SELECT id FROM exams WHERE UPPER(exam_code) = ? AND id != ?",
+            (raw, eid),
+        ).fetchone()
+        if conflict:
+            raise ValueError(f"Test ID '{raw}' is already assigned to another exam.")
+        code = raw
+    else:
+        base = str(existing_code or "").strip().upper() or f"OBE-{1000 + int(eid)}"
+        code = base
+        suffix = 2
+        while conn.execute("SELECT id FROM exams WHERE UPPER(exam_code) = ? AND id != ?", (code, eid)).fetchone():
+            code = f"OBE-{1000 + int(eid)}-{suffix}"
+            suffix += 1
+    conn.execute("UPDATE exams SET exam_code = ? WHERE id = ?", (code, eid))
+    return code
+
+
 class PayloadTooLargeError(ValueError):
     """Raised when request Content-Length exceeds MAX_JSON_BODY_BYTES."""
 
@@ -567,7 +590,9 @@ class handler(BaseHTTPRequestHandler):
                     return _json_response(self, 400, {"error": "Attempt is still in progress"})
                 if user["role"] != "admin":
                     exam_cur = get_exam_full(conn, att_row["exam_id"], include_answers=False)
-                    if exam_cur and not exam_cur.get("results_released", True):
+                    if not exam_cur or exam_cur.get("status") == "draft":
+                        return _json_response(self, 403, {"error": "This exam is currently unpublished by the administrator."})
+                    if not exam_cur.get("results_released", True):
                         return _json_response(self, 200, build_pending_result_payload(conn, exam_cur, att_row))
                 return _json_response(self, 200, get_attempt_analytics(conn, att_id))
 
@@ -873,8 +898,10 @@ class handler(BaseHTTPRequestHandler):
             clauses.append("e.status = ?")
             params.append(STATUS_ALIAS_MAP[raw_status])
         if search:
-            clauses.append("(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.subject) LIKE ? OR LOWER(COALESCE(e.target_category, 'General')) LIKE ?)")
-            params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"])
+            clauses.append(
+                "(LOWER(e.title) LIKE ? OR LOWER(e.description) LIKE ? OR LOWER(e.subject) LIKE ? OR LOWER(COALESCE(e.target_category, 'General')) LIKE ? OR LOWER(COALESCE(e.exam_code, '')) LIKE ? OR CAST(e.id AS TEXT) = ?)"
+            )
+            params.extend([f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%", search])
 
         where_sql = " AND ".join(clauses)
         rows = conn.execute(
@@ -969,6 +996,11 @@ class handler(BaseHTTPRequestHandler):
                         [*exam_ids, user["id"]],
                     ).fetchall():
                         user_override_map[ov["exam_id"]] = int(ov["max_attempts"])
+                    for dc in conn.execute(
+                        f"SELECT exam_id, deleted_attempts_count FROM user_exam_attempt_counters WHERE exam_id IN ({placeholders}) AND user_id = ?",
+                        [*exam_ids, user["id"]],
+                    ).fetchall():
+                        user_used_map[dc["exam_id"]] = user_used_map.get(dc["exam_id"], 0) + int(dc["deleted_attempts_count"] or 0)
 
         exams_out = []
         for r in rows:
@@ -989,8 +1021,11 @@ class handler(BaseHTTPRequestHandler):
             rel_ok = is_exam_results_released(r)
             def_lim = int(r["max_attempts"]) if "max_attempts" in r_keys else 1
 
+            exam_code = (r["exam_code"] or f"OBE-{1000 + eid}") if "exam_code" in r_keys else f"OBE-{1000 + eid}"
+
             full = {
                 "id": eid,
+                "exam_code": exam_code,
                 "title": r["title"],
                 "description": r["description"] or "",
                 "subject": r["subject"],
@@ -1109,12 +1144,12 @@ class handler(BaseHTTPRequestHandler):
         sync_scheduled_result_releases(conn)
         rows = conn.execute(
             """
-            SELECT a.*, e.title AS exam_title, e.subject, e.scope, e.level, e.status AS exam_status,
+            SELECT a.*, e.exam_code, e.title AS exam_title, e.subject, e.scope, e.level, e.status AS exam_status,
                    e.result_release_mode, e.result_release_at, e.results_released,
                    COALESCE(e.target_category, 'General') AS exam_target_category
             FROM attempts a
             JOIN exams e ON e.id = a.exam_id
-            WHERE a.user_id = ?
+            WHERE a.user_id = ? AND e.status != 'draft'
             ORDER BY a.id DESC
             """,
             (user_id,),
@@ -1123,6 +1158,7 @@ class handler(BaseHTTPRequestHandler):
         out = []
         for r in rows:
             d = dict(r)
+            d["exam_code"] = (d.get("exam_code") or f"OBE-{1000 + d['exam_id']}")
             d["exam_lifecycle"] = {"draft": "unpublished", "live": "live", "over": "attempted"}.get(r["exam_status"], "unpublished")
             rel_ok = is_exam_results_released(r)
             d["results_released"] = rel_ok
@@ -1230,6 +1266,8 @@ class handler(BaseHTTPRequestHandler):
             if method == "PUT":
                 return self._admin_update_exam(conn, eid, body)
             if method == "DELETE":
+                conn.execute("DELETE FROM notifications WHERE exam_id = ?", (eid,))
+                conn.execute("DELETE FROM user_exam_attempt_counters WHERE exam_id = ?", (eid,))
                 conn.execute("DELETE FROM attempt_answers WHERE attempt_id IN (SELECT id FROM attempts WHERE exam_id = ?)", (eid,))
                 conn.execute("DELETE FROM attempts WHERE exam_id = ?", (eid,))
                 conn.execute("DELETE FROM exam_user_attempt_limits WHERE exam_id = ?", (eid,))
@@ -1404,6 +1442,7 @@ class handler(BaseHTTPRequestHandler):
 
         payload = {
             "exam": {
+                "exam_code": ex.get("exam_code", f"OBE-{1000 + exam_id}"),
                 "title": ex["title"],
                 "description": ex.get("description", ""),
                 "subject": ex["subject"],
@@ -1465,6 +1504,7 @@ class handler(BaseHTTPRequestHandler):
             ),
         )
         new_eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        _assign_exam_code(conn, new_eid)
 
         q_insert_sql = """
             INSERT INTO questions (section_id, exam_id, question_type, prompt, image_url, options_json, correct_answer_json, marks, negative_marks, difficulty, topic, solution, secondary_language, prompt_alt, options_alt_json, solution_alt, created_at)
@@ -1544,6 +1584,7 @@ class handler(BaseHTTPRequestHandler):
             (title, str(body.get("description") or "").strip(), subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, rel_mode, rel_at, rel_flag, admin_id, now, now),
         )
         eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        _assign_exam_code(conn, eid, body.get("exam_code"))
 
         for idx, sec in enumerate(body.get("sections") or []):
             q_type = sec.get("question_type") or "single_choice"
@@ -1589,6 +1630,11 @@ class handler(BaseHTTPRequestHandler):
         max_attempts = max(0, int(body.get("max_attempts", existing["max_attempts"] if "max_attempts" in existing.keys() else 1)))
         rel_mode, rel_at, rel_flag = self._resolve_release_settings(body, existing=existing)
         was_released = is_exam_results_released(existing)
+        ex_code = (existing["exam_code"] or "") if "exam_code" in existing.keys() else ""
+        if body.get("exam_code") is not None:
+            _assign_exam_code(conn, eid, body.get("exam_code"), existing_code=ex_code)
+        elif not ex_code.strip():
+            _assign_exam_code(conn, eid)
 
         conn.execute(
             """
@@ -1599,8 +1645,10 @@ class handler(BaseHTTPRequestHandler):
             (title, desc, subject, scope, level, timing_mode, total_time_seconds, status, target_category, rand_q, rand_o, max_attempts, rel_mode, rel_at, rel_flag, utc_now_iso(), eid),
         )
         conn.commit()
-        if rel_flag and not was_released:
-            release_exam_results(conn, eid)
+        if status != "draft":
+            if rel_flag and not was_released:
+                release_exam_results(conn, eid)
+            sync_scheduled_result_releases(conn)
         _json_response(self, 200, {"exam": get_exam_full(conn, eid, include_answers=True)})
 
     def _admin_add_section(self, conn, eid: int, body: dict) -> None:
@@ -1885,6 +1933,7 @@ class handler(BaseHTTPRequestHandler):
             ),
         )
         eid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+        _assign_exam_code(conn, eid, (exam_meta_override or {}).get("exam_code") or em.get("exam_code"))
         total_qs = 0
         for idx, s in enumerate(parsed["sections"]):
             conn.execute(
@@ -2250,13 +2299,17 @@ class handler(BaseHTTPRequestHandler):
             """
             SELECT u.id, u.username, u.role, u.student_id, u.email, u.class_name, u.section_name, u.campus_type,
                    ov.max_attempts AS override_limit,
-                   (SELECT COUNT(*) FROM attempts a WHERE a.exam_id = ? AND a.user_id = u.id AND a.status = 'submitted') AS used_attempts
+                   (
+                       (SELECT COUNT(*) FROM attempts a WHERE a.exam_id = ? AND a.user_id = u.id AND a.status = 'submitted')
+                       + COALESCE(cnt.deleted_attempts_count, 0)
+                   ) AS used_attempts
             FROM users u
             LEFT JOIN exam_user_attempt_limits ov ON ov.exam_id = ? AND ov.user_id = u.id
+            LEFT JOIN user_exam_attempt_counters cnt ON cnt.exam_id = ? AND cnt.user_id = u.id
             WHERE u.role IN ('student', 'gmail_user')
             ORDER BY u.username ASC
             """,
-            (exam_id, exam_id),
+            (exam_id, exam_id, exam_id),
         ).fetchall()
 
         users_out = []

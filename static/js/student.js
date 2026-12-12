@@ -748,29 +748,77 @@ async function fetchAndRenderStudentCatalog(tabOverride = null) {
     });
   }
 
+  window.StudentPrevAttemptedExpanded = false;
+  const isActiveOrPendingLive = (ex) => {
+    const attStat = ex.attempt_status;
+    if (!attStat) return true;
+    const hasRemaining = Boolean(attStat.has_in_progress || attStat.can_start_new);
+    const hasPendingResults = Boolean(ex.user_best_attempt && ex.user_best_attempt.results_released === false);
+    return hasRemaining || hasPendingResults;
+  };
+
+  let visibleExams = data.exams;
+  let prevAttemptedExams = [];
+  if (activeTab === "live") {
+    visibleExams = data.exams.filter(isActiveOrPendingLive);
+    prevAttemptedExams = data.exams.filter((ex) => !isActiveOrPendingLive(ex));
+  }
+
   const banner = document.getElementById("stu-catalog-banner");
   if (banner) {
     banner.classList.remove("hidden");
     if (activeTab === "live") {
-      banner.innerHTML = `<strong>My Live Tests:</strong> Active proctored exams available for your category (<strong>${escapeHtml(window.AppState.user?.category_tag || "General")}</strong>). Attempted live tests remain here until Admin moves them to Practice.`;
+      banner.innerHTML = `<strong>My Live Tests:</strong> Showing live tests with remaining attempts or pending results for your category (<strong>${escapeHtml(window.AppState.user?.category_tag || "General")}</strong>). Completed tests appear under <em>Previously Attempted Tests</em> below.`;
     } else {
       banner.innerHTML = `<strong>Practice &amp; Attempted Tests:</strong> Attempt unlimited times with <strong>no proctoring</strong>. Practice scores are <strong>not stored</strong> in the database and <strong>no rank</strong> is generated.`;
     }
   }
 
   const container = document.getElementById("stu-exam-list");
-  if (!data.exams.length) {
+  const prevWrap = document.getElementById("stu-prev-attempted-wrap");
+
+  if (!visibleExams.length) {
     container.innerHTML = `<div class="glass-card muted">${
       activeTab === "live"
-        ? "No live tests currently available for your category. Check the Practice & Attempted tab for old/other-category tests."
+        ? prevAttemptedExams.length
+          ? "No active live tests with remaining attempts or pending results right now. Expand Previously Attempted Tests below to review completed exams."
+          : "No live tests currently available for your category. Check the Practice & Attempted tab for old/other-category tests."
         : "No practice or turned-over tests available yet."
     }</div>`;
-    return;
+  } else {
+    container.innerHTML = visibleExams.map((ex) => renderExamCardHtml(ex, true)).join("");
   }
 
-  container.innerHTML = data.exams
-    .map((ex) => renderExamCardHtml(ex, true))
-    .join("");
+  if (prevWrap) {
+    if (activeTab === "live" && prevAttemptedExams.length > 0) {
+      prevWrap.classList.remove("hidden");
+      prevWrap.innerHTML = `
+        <div style="display:flex; justify-content:center;">
+          <button class="btn btn-outline" id="toggle-prev-live-btn" type="button" data-count="${prevAttemptedExams.length}" onclick="togglePrevAttemptedLiveTests()">
+            Show Previously Attempted Tests (${prevAttemptedExams.length}) &#9662;
+          </button>
+        </div>
+        <div id="stu-prev-attempted-grid" class="exam-grid hidden" style="margin-top:16px;">
+          ${prevAttemptedExams.map((ex) => renderExamCardHtml(ex, true)).join("")}
+        </div>
+      `;
+    } else {
+      prevWrap.classList.add("hidden");
+      prevWrap.innerHTML = "";
+    }
+  }
+}
+
+function togglePrevAttemptedLiveTests() {
+  const grid = document.getElementById("stu-prev-attempted-grid");
+  const btn = document.getElementById("toggle-prev-live-btn");
+  if (!grid || !btn) return;
+  const count = Number(btn.dataset.count || 0);
+  const nowHidden = grid.classList.toggle("hidden");
+  window.StudentPrevAttemptedExpanded = !nowHidden;
+  btn.innerHTML = nowHidden
+    ? `Show Previously Attempted Tests (${count}) &#9662;`
+    : `Hide Previously Attempted Tests (${count}) &#9652;`;
 }
 
 async function fetchAndRenderStudentHistory() {
@@ -821,7 +869,10 @@ async function fetchAndRenderStudentHistory() {
                     const pendingRel = a.results_released === false;
                     return `
                   <tr class="clickable-row" style="cursor:pointer" onclick="viewAttemptResult(${a.id})" title="Click to open detailed analysis">
-                    <td><strong>${escapeHtml(a.exam_title)}</strong></td>
+                    <td>
+                      <strong>${escapeHtml(a.exam_title)}</strong>
+                      <div class="muted mono" style="font-size:0.74rem; margin-top:2px;">ID: ${escapeHtml(a.exam_code || `OBE-${1000 + a.exam_id}`)}</div>
+                    </td>
                     <td>
                       <span class="badge badge-indigo">${escapeHtml(a.subject)}</span>
                       <span class="badge badge-cyan">${escapeHtml(a.exam_target_category || "General")}</span>
@@ -903,6 +954,7 @@ function renderExamCardHtml(ex, isAuthenticatedPortal = false) {
         <div class="exam-card-top">
           <div class="exam-badges">
             ${statusBadge}
+            <span class="badge badge-slate mono">ID: ${escapeHtml(ex.exam_code || `OBE-${1000 + ex.id}`)}</span>
             <span class="badge badge-cyan">${escapeHtml(ex.subject)}</span>
             <span class="badge badge-indigo">${escapeHtml(ex.target_category || "General")}</span>
             <span class="badge badge-amber">${escapeHtml(ex.scope)} • ${escapeHtml(ex.level)}</span>
@@ -2180,8 +2232,9 @@ function renderResultReport(res) {
       <button class="btn btn-ghost btn-sm" onclick="navigateTo('${backTarget}')">&larr; Back to Dashboard</button>
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
         ${isPractice ? `<span class="badge badge-indigo">PRACTICE SESSION • UNRANKED • NOT SAVED TO DB</span>` : ""}
+        <span class="badge badge-slate mono">ID: ${escapeHtml(res.exam_code || `OBE-${1000 + res.exam_id}`)}</span>
         <span class="badge badge-indigo">${escapeHtml(res.exam_subject)} • ${escapeHtml(res.exam_target_category || "General")} • ${escapeHtml(res.exam_scope)} • ${escapeHtml(res.exam_level)}</span>
-        <button class="btn btn-outline btn-sm" id="btn-print-scorecard" type="button" onclick="printScorecard()">Print / PDF Scorecard</button>
+        <button class="btn btn-outline btn-sm" id="btn-generate-certificate" type="button" onclick="generateCertificate()">Generate Certificate</button>
       </div>
     </div>
 
@@ -2361,6 +2414,11 @@ function renderResultReport(res) {
     </div>
   `;
 
+  const printSheet = document.getElementById("print-certificate-sheet");
+  if (printSheet) {
+    printSheet.innerHTML = buildCertificateMarkup(res);
+  }
+
   renderSolutionsList();
 }
 
@@ -2377,8 +2435,462 @@ function setSolutionSectionFilter(secId) {
   renderSolutionsList();
 }
 
+function _qrGfMul(a, b) {
+  let r = 0;
+  while (b > 0) {
+    if (b & 1) r ^= a;
+    a <<= 1;
+    if (a & 0x100) a ^= 0x11d;
+    b >>= 1;
+  }
+  return r;
+}
+
+function _qrRsGenPoly(deg) {
+  let poly = [1];
+  let root = 1;
+  for (let i = 0; i < deg; i++) {
+    const next = new Array(poly.length + 1).fill(0);
+    for (let j = 0; j < poly.length; j++) {
+      next[j] ^= poly[j];
+      next[j + 1] ^= _qrGfMul(poly[j], root);
+    }
+    poly = next;
+    root = _qrGfMul(root, 2);
+  }
+  return poly;
+}
+
+function _qrRsComputeEc(data, ecLen) {
+  const gen = _qrRsGenPoly(ecLen);
+  const res = new Array(ecLen).fill(0);
+  for (const b of data) {
+    const factor = b ^ res[0];
+    res.shift();
+    res.push(0);
+    for (let j = 0; j < ecLen; j++) {
+      res[j] ^= _qrGfMul(gen[j + 1], factor);
+    }
+  }
+  return res;
+}
+
+function _qrFormatBits(maskIdx) {
+  const data = (1 << 3) | (maskIdx & 7); // EC level L = 01
+  let d = data << 10;
+  for (let i = 4; i >= 0; i--) {
+    if ((d >> (i + 10)) & 1) d ^= 0x537 << i;
+  }
+  return ((data << 10) | d) ^ 0x5412;
+}
+
+function _qrVersionBits(ver) {
+  let d = ver << 12;
+  for (let i = 5; i >= 0; i--) {
+    if ((d >> (i + 12)) & 1) d ^= 0x1f25 << i;
+  }
+  return (ver << 12) | d;
+}
+
+function _encodeQrSvg(text, pixelSize = 148) {
+  const utf8 = new TextEncoder().encode(String(text || ""));
+  // Versions 1..14 Level L: [ver, dataCap, ecPerBlk, g1Blks, g1Data, g2Blks, g2Data]
+  const SPECS = [
+    [1, 19, 7, 1, 19, 0, 0],
+    [2, 34, 10, 1, 34, 0, 0],
+    [3, 55, 15, 1, 55, 0, 0],
+    [4, 80, 20, 1, 80, 0, 0],
+    [5, 108, 26, 1, 108, 0, 0],
+    [6, 136, 18, 2, 68, 0, 0],
+    [7, 156, 20, 2, 78, 0, 0],
+    [8, 194, 24, 2, 97, 0, 0],
+    [9, 232, 30, 2, 116, 0, 0],
+    [10, 274, 18, 2, 68, 2, 69],
+    [11, 324, 20, 4, 81, 0, 0],
+    [12, 370, 24, 2, 92, 2, 93],
+    [13, 428, 26, 4, 107, 0, 0],
+    [14, 461, 30, 3, 115, 1, 116],
+  ];
+  const ALIGN = [
+    [], [6, 18], [6, 22], [6, 26], [6, 30], [6, 34], [6, 22, 38],
+    [6, 24, 42], [6, 26, 46], [6, 28, 50], [6, 30, 54], [6, 32, 58], [6, 34, 62], [6, 26, 46, 66],
+  ];
+
+  let chosen = SPECS[SPECS.length - 1];
+  for (const sp of SPECS) {
+    const hdrBytes = sp[0] <= 9 ? 2 : 3;
+    if (utf8.length <= sp[1] - hdrBytes) {
+      chosen = sp;
+      break;
+    }
+  }
+  const [ver, dataCap, ecLen, g1Blks, g1Data, g2Blks, g2Data] = chosen;
+  const maxBytes = dataCap - (ver <= 9 ? 2 : 3);
+  const msgBytes = utf8.length > maxBytes ? utf8.slice(0, maxBytes) : utf8;
+
+  // Build bitstream (Byte mode 0100)
+  const bits = [];
+  const pushBits = (val, n) => {
+    for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1);
+  };
+  pushBits(0b0100, 4);
+  pushBits(msgBytes.length, ver <= 9 ? 8 : 16);
+  for (const b of msgBytes) pushBits(b, 8);
+  const capBits = dataCap * 8;
+  pushBits(0, Math.min(4, capBits - bits.length));
+  while (bits.length % 8 !== 0) bits.push(0);
+  const padBytes = [0xec, 0x11];
+  let pi = 0;
+  while (bits.length < capBits) {
+    pushBits(padBytes[pi % 2], 8);
+    pi++;
+  }
+
+  const codewords = [];
+  for (let i = 0; i < bits.length; i += 8) {
+    let val = 0;
+    for (let k = 0; k < 8; k++) val = (val << 1) | bits[i + k];
+    codewords.push(val);
+  }
+
+  // Split into RS blocks and interleave data + EC codewords
+  const dataBlocks = [];
+  const ecBlocks = [];
+  let offset = 0;
+  for (let i = 0; i < g1Blks; i++) {
+    const blk = codewords.slice(offset, offset + g1Data);
+    offset += g1Data;
+    dataBlocks.push(blk);
+    ecBlocks.push(_qrRsComputeEc(blk, ecLen));
+  }
+  for (let i = 0; i < g2Blks; i++) {
+    const blk = codewords.slice(offset, offset + g2Data);
+    offset += g2Data;
+    dataBlocks.push(blk);
+    ecBlocks.push(_qrRsComputeEc(blk, ecLen));
+  }
+
+  const interleaved = [];
+  const maxDataLen = Math.max(g1Data, g2Data);
+  for (let i = 0; i < maxDataLen; i++) {
+    for (const blk of dataBlocks) if (i < blk.length) interleaved.push(blk[i]);
+  }
+  for (let i = 0; i < ecLen; i++) {
+    for (const ec of ecBlocks) interleaved.push(ec[i]);
+  }
+
+  const N = 17 + 4 * ver;
+  const grid = Array.from({ length: N }, () => new Array(N).fill(false));
+  const isFunc = Array.from({ length: N }, () => new Array(N).fill(false));
+  const setFunc = (r, c, dark) => {
+    if (r >= 0 && r < N && c >= 0 && c < N) {
+      grid[r][c] = dark;
+      isFunc[r][c] = true;
+    }
+  };
+  const drawFinder = (topR, leftC) => {
+    for (let dr = -1; dr <= 7; dr++) {
+      for (let dc = -1; dc <= 7; dc++) {
+        const rr = topR + dr;
+        const cc = leftC + dc;
+        if (rr < 0 || rr >= N || cc < 0 || cc >= N) continue;
+        const inOuter = dr >= 0 && dr <= 6 && dc >= 0 && dc <= 6;
+        const dark = inOuter && (dr === 0 || dr === 6 || dc === 0 || dc === 6 || (dr >= 2 && dr <= 4 && dc >= 2 && dc <= 4));
+        setFunc(rr, cc, dark);
+      }
+    }
+  };
+
+  drawFinder(0, 0);
+  drawFinder(0, N - 7);
+  drawFinder(N - 7, 0);
+
+  for (let i = 8; i < N - 8; i++) {
+    setFunc(6, i, i % 2 === 0);
+    setFunc(i, 6, i % 2 === 0);
+  }
+  setFunc(N - 8, 8, true);
+
+  const posList = ALIGN[ver - 1] || [];
+  for (const ar of posList) {
+    for (const ac of posList) {
+      if ((ar === 6 && ac === 6) || (ar === 6 && ac === N - 7) || (ar === N - 7 && ac === 6)) continue;
+      for (let dr = -2; dr <= 2; dr++) {
+        for (let dc = -2; dc <= 2; dc++) {
+          setFunc(ar + dr, ac + dc, Math.max(Math.abs(dr), Math.abs(dc)) !== 1);
+        }
+      }
+    }
+  }
+
+  // Reserve format info cells
+  for (let i = 0; i <= 8; i++) {
+    if (i !== 6) {
+      setFunc(8, i, false);
+      setFunc(i, 8, false);
+    }
+  }
+  for (let i = 0; i < 8; i++) setFunc(8, N - 1 - i, false);
+  for (let i = 0; i < 7; i++) setFunc(N - 1 - i, 8, false);
+
+  if (ver >= 7) {
+    const vBits = _qrVersionBits(ver);
+    for (let i = 0; i < 18; i++) {
+      const dark = ((vBits >> i) & 1) === 1;
+      const a = N - 11 + (i % 3);
+      const b = Math.floor(i / 3);
+      setFunc(a, b, dark);
+      setFunc(b, a, dark);
+    }
+  }
+
+  // Place interleaved codeword bits
+  let bitIdx = 0;
+  const totalPayloadBits = interleaved.length * 8;
+  let dirUp = true;
+  for (let right = N - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let step = 0; step < N; step++) {
+      const r = dirUp ? N - 1 - step : step;
+      for (let lr = 0; lr < 2; lr++) {
+        const c = right - lr;
+        if (!isFunc[r][c]) {
+          let dark = false;
+          if (bitIdx < totalPayloadBits) {
+            dark = ((interleaved[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1) === 1;
+            bitIdx++;
+          }
+          grid[r][c] = dark;
+        }
+      }
+    }
+    dirUp = !dirUp;
+  }
+
+  const maskFn = (m, r, c) => {
+    switch (m) {
+      case 0: return (r + c) % 2 === 0;
+      case 1: return r % 2 === 0;
+      case 2: return c % 3 === 0;
+      case 3: return (r + c) % 3 === 0;
+      case 4: return (Math.floor(r / 2) + Math.floor(c / 3)) % 2 === 0;
+      case 5: return ((r * c) % 2 + (r * c) % 3) === 0;
+      case 6: return ((r * c) % 2 + (r * c) % 3) % 2 === 0;
+      default: return ((r + c) % 2 + (r * c) % 3) % 2 === 0;
+    }
+  };
+
+  const writeFormat = (mat, maskIdx) => {
+    const fmt = _qrFormatBits(maskIdx);
+    for (let i = 0; i <= 5; i++) mat[8][i] = ((fmt >> (14 - i)) & 1) === 1;
+    mat[8][7] = ((fmt >> 8) & 1) === 1;
+    mat[8][8] = ((fmt >> 7) & 1) === 1;
+    mat[7][8] = ((fmt >> 6) & 1) === 1;
+    for (let i = 9; i < 15; i++) mat[14 - i][8] = ((fmt >> (14 - i)) & 1) === 1;
+
+    for (let i = 0; i < 8; i++) mat[8][N - 1 - i] = ((fmt >> i) & 1) === 1;
+    for (let i = 0; i < 7; i++) mat[N - 1 - i][8] = ((fmt >> (14 - i)) & 1) === 1;
+    mat[N - 8][8] = true;
+  };
+
+  let bestMask = 0;
+  let bestScore = Infinity;
+  let bestMat = grid;
+  for (let m = 0; m < 8; m++) {
+    const cand = grid.map((row, r) => row.map((v, c) => (!isFunc[r][c] && maskFn(m, r, c) ? !v : v)));
+    writeFormat(cand, m);
+    let penalty = 0;
+    let darkCount = 0;
+    for (let r = 0; r < N; r++) {
+      let runLen = 1;
+      for (let c = 0; c < N; c++) {
+        if (cand[r][c]) darkCount++;
+        if (c > 0 && cand[r][c] === cand[r][c - 1]) {
+          runLen++;
+        } else {
+          if (runLen >= 5) penalty += 3 + (runLen - 5);
+          runLen = 1;
+        }
+      }
+      if (runLen >= 5) penalty += 3 + (runLen - 5);
+    }
+    for (let c = 0; c < N; c++) {
+      let runLen = 1;
+      for (let r = 0; r < N; r++) {
+        if (r > 0 && cand[r][c] === cand[r - 1][c]) {
+          runLen++;
+        } else {
+          if (runLen >= 5) penalty += 3 + (runLen - 5);
+          runLen = 1;
+        }
+      }
+      if (runLen >= 5) penalty += 3 + (runLen - 5);
+    }
+    for (let r = 0; r < N - 1; r++) {
+      for (let c = 0; c < N - 1; c++) {
+        const v = cand[r][c];
+        if (v === cand[r][c + 1] && v === cand[r + 1][c] && v === cand[r + 1][c + 1]) penalty += 3;
+      }
+    }
+    const pctDark = (darkCount * 100) / (N * N);
+    penalty += Math.floor(Math.abs(pctDark - 50) / 5) * 10;
+    if (penalty < bestScore) {
+      bestScore = penalty;
+      bestMask = m;
+      bestMat = cand;
+    }
+  }
+  void bestMask;
+
+  const quiet = 3;
+  const dim = N + quiet * 2;
+  let paths = "";
+  for (let r = 0; r < N; r++) {
+    for (let c = 0; c < N; c++) {
+      if (bestMat[r][c]) {
+        paths += `M${c + quiet},${r + quiet}h1v1h-1z`;
+      }
+    }
+  }
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="${pixelSize}" height="${pixelSize}" shape-rendering="crispEdges" role="img" aria-label="Certificate Verification QR Code"><rect width="${dim}" height="${dim}" fill="#ffffff"/><path d="${paths}" fill="#0f172a"/></svg>`;
+}
+
+function buildCertificateMarkup(res) {
+  if (!res || !res.summary) return "";
+  const s = res.summary;
+  const rk = res.ranking || {};
+  const isPractice = Boolean(res.is_practice_mode);
+  const testCode = res.exam_code || `OBE-${1000 + Number(res.exam_id || 0)}`;
+  const candidateId = res.user?.student_id || res.user?.email || `OB-USR-${res.user?.id || "0"}`;
+  const certId =
+    res.certificate_id ||
+    `OBC-PRAC-${res.exam_id || 0}-${String(res.user?.id || 0)}-${Math.abs(Math.round(Number(s.total_score || 0) * 10))}`;
+  const rawDate = s.submitted_at || s.started_at || new Date().toISOString();
+  const formattedDate = new Date(rawDate).toLocaleString();
+  const rankDisplay = isPractice
+    ? "Practice (Unranked)"
+    : `#${rk.attempt_rank || 1} of ${rk.total_attempts || 1}`;
+  const qrPayload = JSON.stringify({
+    cert_id: certId,
+    student_id: candidateId,
+    student_name: res.user?.username || "Candidate",
+    test_id: testCode,
+    test_name: res.exam_title,
+    subject: res.exam_subject,
+    score: `${s.total_score}/${s.max_score}`,
+    rank: rankDisplay,
+    percentage: `${s.percentage}%`,
+    date_time: formattedDate,
+    duration: formatReadableTime(s.total_time_spent_seconds || 0),
+  });
+  const qrSvg = _encodeQrSvg(qrPayload, 136);
+
+  return `
+    <div class="cert-frame">
+      <div class="cert-watermark" aria-hidden="true">OPEN BOOK EXAM &bull; OFFICIAL VERIFIED TRANSCRIPT</div>
+      <div class="cert-inner-border">
+        <div class="cert-header">
+          <div class="cert-org">OPEN BOOK EXAM</div>
+          <div class="cert-sub-org">QUANTUM ASSESSMENT BOARD &bull; ACADEMIC EVALUATION DIRECTORATE</div>
+          <h1 class="cert-title">${isPractice ? "Certificate of Practice Assessment" : "Official Certificate of Achievement"}</h1>
+          <div class="cert-id-line">Unique Certificate ID: <span class="mono">${escapeHtml(certId)}</span></div>
+        </div>
+
+        <p class="cert-statement">
+          This is to formally certify that the candidate named below successfully appeared for and completed the prescribed examination under the Open Book Exam Assessment System.
+        </p>
+
+        <div class="cert-details-grid">
+          <div class="cert-field">
+            <span class="cert-label">Candidate Name</span>
+            <strong class="cert-value">${escapeHtml(res.user?.username || "Candidate")}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Student / Candidate ID</span>
+            <strong class="cert-value mono">${escapeHtml(candidateId)}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Examination Title</span>
+            <strong class="cert-value">${escapeHtml(res.exam_title)}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Unique Test ID &amp; Subject</span>
+            <strong class="cert-value">${escapeHtml(testCode)} &bull; ${escapeHtml(res.exam_subject)}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Marks Obtained</span>
+            <strong class="cert-value mono">${s.total_score} / ${s.max_score}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Percentage</span>
+            <strong class="cert-value mono">${s.percentage}%</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Cohort Rank</span>
+            <strong class="cert-value mono">${escapeHtml(rankDisplay)}</strong>
+          </div>
+          <div class="cert-field">
+            <span class="cert-label">Date &amp; Time of Test</span>
+            <strong class="cert-value">${escapeHtml(formattedDate)} (${escapeHtml(formatReadableTime(s.total_time_spent_seconds || 0))})</strong>
+          </div>
+        </div>
+
+        <div class="cert-footer">
+          <div class="cert-qr-box">
+            ${qrSvg}
+            <div class="cert-qr-caption">Scan QR to inspect embedded certificate record</div>
+          </div>
+
+          <div class="cert-seal-wrap" aria-label="Official Seal of Open Book Exam">
+            <svg viewBox="0 0 140 140" width="126" height="126" xmlns="http://www.w3.org/2000/svg">
+              <circle cx="70" cy="70" r="64" fill="none" stroke="#1e3a8a" stroke-width="3" stroke-dasharray="4 3"/>
+              <circle cx="70" cy="70" r="56" fill="rgba(30,58,138,0.06)" stroke="#1e3a8a" stroke-width="2"/>
+              <circle cx="70" cy="70" r="38" fill="none" stroke="#b45309" stroke-width="1.5"/>
+              <text x="70" y="31" text-anchor="middle" font-size="9" font-weight="800" fill="#1e3a8a" letter-spacing="1.2">OPEN BOOK EXAM</text>
+              <text x="70" y="67" text-anchor="middle" font-size="11" font-weight="900" fill="#b45309" letter-spacing="1">VERIFIED</text>
+              <text x="70" y="81" text-anchor="middle" font-size="8.5" font-weight="800" fill="#1e3a8a" letter-spacing="1">OFFICIAL SEAL</text>
+              <text x="70" y="114" text-anchor="middle" font-size="8" font-weight="700" fill="#1e3a8a" letter-spacing="1">EXAM AUTHORITY</text>
+            </svg>
+          </div>
+
+          <div class="cert-sign-box">
+            <div class="cert-sign-line"></div>
+            <div class="cert-sign-title">Controller of Examinations</div>
+            <div class="cert-sign-sub">Open Book Exam Directorate</div>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function generateCertificate() {
+  if (!LastResultData || !LastResultData.summary) {
+    showToast("Certificate is available once evaluation results are declared.", "error");
+    return;
+  }
+  const certHtml = buildCertificateMarkup(LastResultData);
+  const printSheet = document.getElementById("print-certificate-sheet");
+  if (printSheet) printSheet.innerHTML = certHtml;
+
+  openGenericModal(`
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:14px;">
+      <div>
+        <span class="eyebrow">OFFICIAL VERIFIED CERTIFICATE</span>
+        <h3 style="margin:0;">Examination Certificate Preview</h3>
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button class="btn btn-primary btn-sm" id="cert-print-pdf-btn" type="button" onclick="window.print()">Print / Save Certificate PDF</button>
+      </div>
+    </div>
+    <div class="cert-modal-preview">
+      ${certHtml}
+    </div>
+  `);
+}
+
 function printScorecard() {
-  window.print();
+  generateCertificate();
 }
 
 function renderSolutionsList() {

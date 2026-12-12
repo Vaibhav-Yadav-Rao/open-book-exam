@@ -1893,6 +1893,167 @@ body.app-loading-locked select {
   }
 }
 
+/* Official University-Style Certificate & Print Layout */
+.print-cert-root {
+  display: none;
+}
+.cert-modal-preview {
+  overflow-x: auto;
+  padding: 4px;
+}
+.cert-frame {
+  position: relative;
+  background: linear-gradient(180deg, #fffdf7 0%, #f8f5ec 100%);
+  color: #0f172a;
+  padding: 14px;
+  border: 6px double #1e3a8a;
+  border-radius: 6px;
+  box-shadow: 0 18px 40px rgba(15, 23, 42, 0.28);
+  font-family: Georgia, "Times New Roman", serif;
+  overflow: hidden;
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.cert-inner-border {
+  position: relative;
+  z-index: 2;
+  border: 2px solid #b45309;
+  padding: 20px 22px;
+}
+.cert-watermark {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%) rotate(-24deg);
+  font-size: 1.55rem;
+  font-weight: 900;
+  letter-spacing: 0.16em;
+  color: rgba(30, 58, 138, 0.065);
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+  user-select: none;
+}
+.cert-header {
+  text-align: center;
+  border-bottom: 2px solid rgba(30, 58, 138, 0.22);
+  padding-bottom: 14px;
+  margin-bottom: 16px;
+}
+.cert-org {
+  font-size: 1.45rem;
+  font-weight: 900;
+  letter-spacing: 0.18em;
+  color: #1e3a8a;
+}
+.cert-sub-org {
+  font-family: var(--font-sans);
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.14em;
+  color: #92400e;
+  margin-top: 3px;
+}
+.cert-title {
+  margin: 12px 0 6px;
+  font-size: 1.55rem;
+  color: #0f172a;
+}
+.cert-id-line {
+  font-family: var(--font-sans);
+  font-size: 0.8rem;
+  color: #334155;
+  font-weight: 600;
+}
+.cert-statement {
+  text-align: center;
+  font-size: 0.94rem;
+  line-height: 1.55;
+  color: #334155;
+  max-width: 620px;
+  margin: 0 auto 18px;
+}
+.cert-details-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px 18px;
+  background: rgba(255, 255, 255, 0.75);
+  border: 1px solid rgba(30, 58, 138, 0.18);
+  border-radius: 6px;
+  padding: 14px 16px;
+  margin-bottom: 20px;
+  font-family: var(--font-sans);
+}
+.cert-field {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-bottom: 1px dashed rgba(148, 163, 184, 0.4);
+  padding-bottom: 6px;
+}
+.cert-label {
+  font-size: 0.68rem;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  color: #64748b;
+  font-weight: 700;
+}
+.cert-value {
+  font-size: 0.94rem;
+  color: #0f172a;
+}
+.cert-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-around;
+  gap: 16px;
+  padding-top: 6px;
+}
+.cert-qr-box {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  font-family: var(--font-sans);
+}
+.cert-qr-box svg {
+  border: 1px solid #cbd5e1;
+  border-radius: 4px;
+  padding: 3px;
+  background: #ffffff;
+}
+.cert-qr-caption {
+  font-size: 0.66rem;
+  color: #475569;
+  max-width: 146px;
+  text-align: center;
+}
+.cert-seal-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.cert-sign-box {
+  text-align: center;
+  min-width: 170px;
+  font-family: var(--font-sans);
+}
+.cert-sign-line {
+  border-top: 1.5px solid #0f172a;
+  margin-bottom: 6px;
+}
+.cert-sign-title {
+  font-size: 0.8rem;
+  font-weight: 800;
+  color: #0f172a;
+}
+.cert-sign-sub {
+  font-size: 0.7rem;
+  color: #475569;
+}
+
 @media print {
   * {
     -webkit-print-color-adjust: exact;
@@ -1901,44 +2062,28 @@ body.app-loading-locked select {
   body {
     background: #ffffff !important;
     color: #0f172a !important;
+    margin: 0 !important;
   }
   .bg-grid,
   .bg-glow,
   .navbar,
+  .main-shell,
+  .modal-backdrop,
+  .freeze-overlay,
   .toast-container,
   .top-loading-bar,
   .global-loading-overlay,
   .print-hidden {
     display: none !important;
   }
-  .result-tab-panel {
+  .print-cert-root {
     display: block !important;
+    padding: 8mm !important;
   }
-  .main-shell {
-    padding: 0 !important;
-    max-width: 100% !important;
-  }
-  .table-wrap {
-    overflow: visible !important;
-  }
-  .glass-card,
-  .kpi-card,
-  .solution-card {
-    background: #ffffff !important;
-    color: #0f172a !important;
-    border: 1px solid #cbd5e1 !important;
+  .cert-frame {
     box-shadow: none !important;
+    min-width: 0 !important;
+    width: 100% !important;
     break-inside: avoid;
-  }
-  .rich-code-block {
-    background: #f8fafc !important;
-    color: #0f172a !important;
-    border: 1px solid #cbd5e1 !important;
-  }
-  .muted { color: #475569 !important; }
-  .badge {
-    border: 1px solid #94a3b8 !important;
-    color: #0f172a !important;
-    background: #f1f5f9 !important;
   }
 }
